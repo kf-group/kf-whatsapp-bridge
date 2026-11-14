@@ -1,0 +1,287 @@
+// KF WhatsApp Bridge
+// Meta WhatsApp Cloud API  <->  KF Ledger (Google Sheet behind the AppSheet app)
+//
+//   GET  /webhook  Meta webhook verification
+//   POST /webhook  incoming messages, delivery statuses, coexistence echoes -> WA Message rows (+ Lead)
+//   POST /send     called by the KF Ledger AppSheet bot with {"id": "<WA Message id>"} -> sends via Meta
+//   GET  /health   liveness
+//
+// Secrets come from environment variables (mounted from Google Secret Manager on Cloud Run):
+//   META_TOKEN    permanent system-user token (KF Ledger Bridge)
+//   APP_SECRET    Meta app secret (to check X-Hub-Signature-256)
+//   VERIFY_TOKEN  random string also entered in the Meta webhook settings
+//   BRIDGE_KEY    random string the AppSheet bot sends in the X-Bridge-Key header
+// Config:
+//   LEDGER_ID     KF Ledger spreadsheet ID
+//   GRAPH_VERSION e.g. v25.0
+
+const express = require('express');
+const crypto = require('crypto');
+const { google } = require('googleapis');
+
+const LEDGER_ID = process.env.LEDGER_ID || '18PMXUzfN_KcZ2z5pgtuE7k9G_CBBK_5dH_8M4-1bMrw';
+const GRAPH = 'https://graph.facebook.com/' + (process.env.GRAPH_VERSION || 'v25.0');
+const REUSE_DAYS = Number(process.env.REUSE_DAYS || 30);       // reuse an open lead for this phone if newer than this
+const CUSTOMER_REUSE_DAYS = 7;                                   // existing customers: one new lead per 7 days
+const CLOSED = ['converted', 'lost', 'onboard as customer'];
+
+const app = express();
+app.use(express.json({ limit: '2mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
+
+// ---------------- Google Sheets helpers ----------------
+let sheetsApi;
+async function sheets() {
+  if (!sheetsApi) {
+    const auth = new google.auth.GoogleAuth({ scopes: ['https://www.googleapis.com/auth/spreadsheets'] });
+    sheetsApi = google.sheets({ version: 'v4', auth });
+  }
+  return sheetsApi;
+}
+async function readTable(name) {
+  const s = await sheets();
+  const r = await s.spreadsheets.values.get({ spreadsheetId: LEDGER_ID, range: `'${name}'`, valueRenderOption: 'FORMATTED_VALUE' });
+  const rows = r.data.values || [];
+  const head = (rows[0] || []).map(String);
+  return { head, rows: rows.slice(1).map((v, i) => ({ row: i + 2, v, get: k => String(v[head.indexOf(k)] ?? '') })) };
+}
+function colLetter(n) { let s = ''; n++; while (n) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; }
+async function appendRow(name, head, obj) {
+  const s = await sheets();
+  const row = head.map(h => (obj[h] === undefined ? '' : obj[h]));
+  await s.spreadsheets.values.append({ spreadsheetId: LEDGER_ID, range: `'${name}'!A1`, valueInputOption: 'USER_ENTERED', insertDataOption: 'INSERT_ROWS', requestBody: { values: [row] } });
+}
+async function setCells(name, head, rowNum, obj) {
+  const s = await sheets();
+  const data = Object.keys(obj).filter(k => head.indexOf(k) >= 0)
+    .map(k => ({ range: `'${name}'!${colLetter(head.indexOf(k))}${rowNum}`, values: [[obj[k]]] }));
+  if (data.length) await s.spreadsheets.values.batchUpdate({ spreadsheetId: LEDGER_ID, requestBody: { valueInputOption: 'USER_ENTERED', data } });
+}
+
+// ---------------- small utils ----------------
+const id8 = () => crypto.randomBytes(4).toString('hex');
+const last10 = p => String(p || '').replace(/\D/g, '').slice(-10);
+const pad = n => String(n).padStart(2, '0');
+function ist(d) { // dd-mm-yyyy hh:mm:ss in India time (matches existing KF Ledger rows)
+  const t = new Date(d.getTime() + 330 * 60000);
+  return `${pad(t.getUTCDate())}-${pad(t.getUTCMonth() + 1)}-${t.getUTCFullYear()} ${pad(t.getUTCHours())}:${pad(t.getUTCMinutes())}:${pad(t.getUTCSeconds())}`;
+}
+function istDate(d) { return ist(d).slice(0, 10); }
+function parseIst(s) { // dd-mm-yyyy[ hh:mm[:ss]] or dd/mm/yyyy
+  const m = String(s).match(/(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (!m) return null;
+  return new Date(Date.UTC(+m[3], +m[2] - 1, +m[1], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0)) - 330 * 60000);
+}
+const log = (...a) => console.log(JSON.stringify({ t: new Date().toISOString(), msg: a.map(String).join(' ') }));
+
+// ---------------- Meta signature check ----------------
+function signatureOk(req) {
+  const secret = process.env.APP_SECRET;
+  if (!secret) return true; // allowed only before the secret is configured
+  const sig = req.get('x-hub-signature-256') || '';
+  const mac = 'sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody || '').digest('hex');
+  return sig.length === mac.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(mac));
+}
+
+// ---------------- webhook verification ----------------
+app.get('/webhook', (req, res) => {
+  if (req.query['hub.mode'] === 'subscribe' && process.env.VERIFY_TOKEN && req.query['hub.verify_token'] === process.env.VERIFY_TOKEN) {
+    return res.status(200).send(String(req.query['hub.challenge'] || ''));
+  }
+  res.sendStatus(403);
+});
+
+// ---------------- incoming events ----------------
+app.post('/webhook', async (req, res) => {
+  if (!signatureOk(req)) { log('bad signature'); return res.sendStatus(401); }
+  res.sendStatus(200); // acknowledge fast; Meta retries otherwise
+  const body = req.body;
+  queue = queue.then(() => processEvents(body)).catch(e => log('webhook error', e.stack || e));
+});
+
+// events are handled one at a time (deploy with max 1 instance) so two quick messages never create two leads
+let queue = Promise.resolve();
+async function processEvents(body) {
+  const req = { body };
+  {
+    for (const entry of req.body.entry || []) {
+      for (const ch of entry.changes || []) {
+        const v = ch.value || {};
+        if (ch.field === 'messages') {
+          for (const m of v.messages || []) await handleInbound(v, m);
+          for (const s of v.statuses || []) await handleStatus(s);
+        } else if (ch.field === 'smb_message_echoes') {      // coexistence: replies typed on the phone app
+          for (const m of v.message_echoes || []) await handleEcho(v, m);
+        }
+      }
+    }
+  }
+}
+
+function describe(m) {
+  const t = m.type;
+  const o = m[t] || {};
+  switch (t) {
+    case 'text': return { type: 'text', body: o.body || '' };
+    case 'image': case 'video': case 'document': case 'audio': case 'sticker':
+      return { type: t, body: o.caption || o.filename || '', media: o.id ? 'meta-media:' + o.id : '' };
+    case 'location': return { type: 'location', body: [o.name, o.address, `${o.latitude},${o.longitude}`].filter(Boolean).join(' – ') };
+    case 'button': return { type: 'button', body: o.text || '' };
+    case 'interactive': return { type: 'button', body: (o.button_reply || o.list_reply || {}).title || '' };
+    case 'contacts': return { type: 'contacts', body: (m.contacts || []).map(c => (c.name || {}).formatted_name).join(', ') };
+    case 'reaction': return { type: 'reaction', body: o.emoji || '' };
+    default: return { type: t || 'unknown', body: '' };
+  }
+}
+
+async function numberFor(phoneNumberId) {
+  const t = await readTable('WA Number');
+  return t.rows.find(r => r.get('phone_number_id') === String(phoneNumberId));
+}
+
+async function handleInbound(v, m) {
+  const msgs = await readTable('WA Message');
+  if (msgs.rows.some(r => r.get('wamid') === m.id)) return; // duplicate delivery
+  const num = await numberFor(v.metadata && v.metadata.phone_number_id);
+  if (!num) { log('unknown phone_number_id', v.metadata && v.metadata.phone_number_id); return; }
+  const contact = (v.contacts || []).find(c => c.wa_id === m.from) || {};
+  const name = (contact.profile || {}).name || '';
+  const leadId = await leadFor(m.from, name, num, describe(m).body);
+  const d = describe(m);
+  await appendRow('WA Message', msgs.head, {
+    id: id8(), wamid: m.id, number_id: num.get('id'), direction: 'In',
+    customer_phone: m.from, customer_name: name, lead_id: leadId,
+    type: d.type, body: d.body, media_link: d.media || '', sent_by: '', status: 'received',
+    timestamp: ist(new Date(Number(m.timestamp) * 1000))
+  });
+  log('inbound', m.id, 'lead', leadId);
+}
+
+async function handleEcho(v, m) { // message the business sent from the phone app (coexistence)
+  const msgs = await readTable('WA Message');
+  if (msgs.rows.some(r => r.get('wamid') === m.id)) return;
+  const num = await numberFor(v.metadata && v.metadata.phone_number_id);
+  if (!num) return;
+  const leadId = await leadFor(m.to, '', num, '');
+  const d = describe(m);
+  await appendRow('WA Message', msgs.head, {
+    id: id8(), wamid: m.id, number_id: num.get('id'), direction: 'Out',
+    customer_phone: m.to, customer_name: '', lead_id: leadId, type: d.type, body: d.body,
+    media_link: d.media || '', sent_by: 'Phone app', status: 'sent',
+    timestamp: ist(new Date(Number(m.timestamp) * 1000))
+  });
+}
+
+async function handleStatus(s) {
+  const msgs = await readTable('WA Message');
+  const r = msgs.rows.find(x => x.get('wamid') === s.id);
+  if (!r) return;
+  const order = ['queued', 'sent', 'delivered', 'read'];
+  const cur = r.get('status');
+  if (s.status === 'failed') {
+    const e = (s.errors || [])[0] || {};
+    return setCells('WA Message', msgs.head, r.row, { status: 'failed', error: `${e.code || ''} ${e.title || ''} ${(e.error_data || {}).details || ''}`.trim() });
+  }
+  if (order.indexOf(s.status) > order.indexOf(cur)) await setCells('WA Message', msgs.head, r.row, { status: s.status });
+}
+
+// Find the Lead this conversation belongs to, or create one (Option 1: leads only).
+async function leadFor(waPhone, name, num, firstText) {
+  const p10 = last10(waPhone);
+  const leads = await readTable('Lead');
+  const now = new Date();
+  const mine = leads.rows.filter(r => last10(r.get('contact')) === p10 && p10.length === 10)
+    .map(r => ({ r, at: parseIst(r.get('created_at')) || new Date(0) }))
+    .sort((a, b) => b.at - a.at);
+
+  const customers = await readTable('Customer');
+  const cust = customers.rows.find(c => last10(c.get('contact')) === p10 && p10.length === 10);
+
+  const recent = mine[0];
+  if (recent) {
+    const ageDays = (now - recent.at) / 86400000;
+    const open = !CLOSED.includes(recent.r.get('status').toLowerCase());
+    const limit = cust ? CUSTOMER_REUSE_DAYS : REUSE_DAYS;
+    if (open && ageDays <= limit) {
+      if (!recent.r.get('wa_number_id')) await setCells('Lead', leads.head, recent.r.row, { wa_number_id: num.get('id') });
+      return recent.r.get('id');
+    }
+  }
+  // create a new lead
+  const acc = (await readTable('WA Account')).rows.find(a => a.get('id') === num.get('account_id'));
+  const company = acc ? acc.get('company_id') : '';
+  const id = id8();
+  await appendRow('Lead', leads.head, {
+    id, created_at: ist(now), customer_type: cust ? 'Existing Customer' : 'New Customer',
+    customer_id: cust ? cust.get('id') : '',
+    lead_name: name || (cust ? cust.get('name') : '') || ('WA ' + p10),
+    contact: p10, company_id: company, source: 'WhatsApp',
+    requirement: String(firstText || 'WhatsApp enquiry').slice(0, 300),
+    status: 'Follow-up', assigned_to: num.get('assign_to'),
+    notes: `via WhatsApp ${num.get('display_name') || ''} (${num.get('phone')}) – auto-created by KF WhatsApp Bridge`,
+    'follow up date': istDate(now), wa_number_id: num.get('id')
+  });
+  log('new lead', id, 'for', p10);
+  return id;
+}
+
+// ---------------- outgoing (called by AppSheet bot) ----------------
+app.post('/send', async (req, res) => {
+  if (!process.env.BRIDGE_KEY || req.get('x-bridge-key') !== process.env.BRIDGE_KEY) return res.sendStatus(401);
+  const id = String((req.body || {}).id || '');
+  if (!id) return res.status(400).json({ ok: false, error: 'missing id' });
+  try {
+    const msgs = await readTable('WA Message');
+    const r = msgs.rows.find(x => x.get('id') === id);
+    if (!r) return res.status(404).json({ ok: false, error: 'message not found' });
+    if (r.get('direction') !== 'Out' || r.get('wamid')) return res.json({ ok: true, skipped: true });
+    const nums = await readTable('WA Number');
+    const num = nums.rows.find(n => n.get('id') === r.get('number_id'));
+    if (!num) return fail('number not found');
+
+    let to = r.get('customer_phone').replace(/\D/g, '');
+    if (!to && r.get('lead_id')) {
+      const lead = (await readTable('Lead')).rows.find(l => l.get('id') === r.get('lead_id'));
+      to = lead ? lead.get('contact').replace(/\D/g, '') : '';
+    }
+    if (to.length === 10) to = '91' + to;
+    if (!to) return fail('no customer phone');
+
+    let payload;
+    if (r.get('template_id')) {
+      const tpl = (await readTable('WA Template')).rows.find(t => t.get('id') === r.get('template_id'));
+      if (!tpl) return fail('template not found');
+      const params = r.get('body') ? r.get('body').split('|').map(x => ({ type: 'text', text: x.trim() })) : [];
+      payload = { messaging_product: 'whatsapp', to, type: 'template',
+        template: { name: tpl.get('name'), language: { code: tpl.get('language') || 'en' },
+          components: params.length ? [{ type: 'body', parameters: params }] : [] } };
+    } else {
+      payload = { messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { preview_url: true, body: r.get('body') } };
+    }
+
+    const resp = await fetch(`${GRAPH}/${num.get('phone_number_id')}/messages`, {
+      method: 'POST', headers: { Authorization: 'Bearer ' + process.env.META_TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const j = await resp.json();
+    if (!resp.ok) {
+      const e = j.error || {};
+      return fail(`${e.code || resp.status} ${e.message || ''} ${(e.error_data || {}).details || ''}`.trim());
+    }
+    await setCells('WA Message', msgs.head, r.row, { wamid: j.messages[0].id, status: 'sent', customer_phone: to, error: '' });
+    return res.json({ ok: true, wamid: j.messages[0].id });
+
+    async function fail(msg) {
+      await setCells('WA Message', msgs.head, r.row, { status: 'failed', error: msg.slice(0, 300) });
+      log('send failed', id, msg);
+      return res.status(200).json({ ok: false, error: msg });
+    }
+  } catch (e) {
+    log('send error', e.stack || e);
+    res.status(500).json({ ok: false, error: 'server error' });
+  }
+});
+
+app.get('/health', (_req, res) => res.json({ ok: true, service: 'kf-whatsapp-bridge' }));
+
+const port = process.env.PORT || 8080;
+app.listen(port, () => log('listening on', port));
