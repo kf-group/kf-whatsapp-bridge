@@ -45,15 +45,17 @@ async function readTable(name) {
   return { head, rows: rows.slice(1).map((v, i) => ({ row: i + 2, v, get: k => String(v[head.indexOf(k)] ?? '') })) };
 }
 function colLetter(n) { let s = ''; n++; while (n) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; }
+// Customers write these texts: a leading = + - @ must stay text, never become a sheet formula.
+const safe = x => (typeof x === 'string' && /^[=+\-@']/.test(x) ? "'" + x : x);
 async function appendRow(name, head, obj) {
   const s = await sheets();
-  const row = head.map(h => (obj[h] === undefined ? '' : obj[h]));
+  const row = head.map(h => (obj[h] === undefined ? '' : safe(obj[h])));
   await s.spreadsheets.values.append({ spreadsheetId: LEDGER_ID, range: `'${name}'!A1`, valueInputOption: 'USER_ENTERED', insertDataOption: 'INSERT_ROWS', requestBody: { values: [row] } });
 }
 async function setCells(name, head, rowNum, obj) {
   const s = await sheets();
   const data = Object.keys(obj).filter(k => head.indexOf(k) >= 0)
-    .map(k => ({ range: `'${name}'!${colLetter(head.indexOf(k))}${rowNum}`, values: [[obj[k]]] }));
+    .map(k => ({ range: `'${name}'!${colLetter(head.indexOf(k))}${rowNum}`, values: [[safe(obj[k])]] }));
   if (data.length) await s.spreadsheets.values.batchUpdate({ spreadsheetId: LEDGER_ID, requestBody: { valueInputOption: 'USER_ENTERED', data } });
 }
 
@@ -76,7 +78,7 @@ const log = (...a) => console.log(JSON.stringify({ t: new Date().toISOString(), 
 // ---------------- Meta signature check ----------------
 function signatureOk(req) {
   const secret = process.env.APP_SECRET;
-  if (!secret) return true; // allowed only before the secret is configured
+  if (!secret) return false;
   const sig = req.get('x-hub-signature-256') || '';
   const mac = 'sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody || '').digest('hex');
   return sig.length === mac.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(mac));
@@ -91,11 +93,14 @@ app.get('/webhook', (req, res) => {
 });
 
 // ---------------- incoming events ----------------
+// Answer Meta only after the rows are written: Cloud Run stops giving CPU once the reply is sent, and a
+// failed write must return 500 so Meta sends the event again (repeats are skipped by wamid).
 app.post('/webhook', async (req, res) => {
   if (!signatureOk(req)) { log('bad signature'); return res.sendStatus(401); }
-  res.sendStatus(200); // acknowledge fast; Meta retries otherwise
-  const body = req.body;
-  queue = queue.then(() => processEvents(body)).catch(e => log('webhook error', e.stack || e));
+  const job = queue.then(() => processEvents(req.body));
+  queue = job.catch(() => {});
+  try { await job; res.sendStatus(200); }
+  catch (e) { log('webhook error', e.stack || e); res.sendStatus(500); }
 });
 
 // events are handled one at a time (deploy with max 1 instance) so two quick messages never create two leads
