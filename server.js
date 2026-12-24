@@ -5,6 +5,7 @@
 //   POST /webhook  incoming messages, delivery statuses, coexistence echoes -> WA Message rows (+ Lead)
 //   POST /sweep    called every minute by Cloud Scheduler -> sends the queued WA Message rows via Meta
 //                  (AppSheet cannot call us: the Workspace policy blocks webhooks and stops the whole app loading)
+//   GET  /connect  page that links a phone-app number to the API (connect.js; off by default)
 //   GET  /health   liveness
 //
 // Secrets come from environment variables (mounted from Google Secret Manager on Cloud Run):
@@ -167,7 +168,8 @@ async function handleEcho(v, m) { // message the business sent from the phone ap
   if (msgs.rows.some(r => r.get('wamid') === m.id)) return;
   const num = await numberFor(v.metadata && v.metadata.phone_number_id);
   if (!num) return;
-  const leadId = await leadFor(m.to, '', num, '');
+  // Staff also message drivers, colleagues and vendors from the phone: never create a Lead from an outgoing message.
+  const leadId = await leadFor(m.to, '', num, '', false);
   const d = describe(m);
   await appendRow('WA Message', msgs.head, {
     id: id8(), wamid: m.id, number_id: num.get('id'), direction: 'Out',
@@ -191,7 +193,7 @@ async function handleStatus(s) {
 }
 
 // Find the Lead this conversation belongs to, or create one (Option 1: leads only).
-async function leadFor(waPhone, name, num, firstText) {
+async function leadFor(waPhone, name, num, firstText, create = true) {
   const p10 = last10(waPhone);
   const leads = await readTable('Lead');
   const now = new Date();
@@ -212,6 +214,7 @@ async function leadFor(waPhone, name, num, firstText) {
       return recent.r.get('id');
     }
   }
+  if (!create) return '';
   // create a new lead
   const acc = (await readTable('WA Account')).rows.find(a => a.get('id') === num.get('account_id'));
   const company = acc ? acc.get('company_id') : '';
@@ -312,6 +315,8 @@ async function sendToMeta(r) {
   }
   return { to, wamid: j.messages[0].id };
 }
+
+require('./connect')(app, { GRAPH, readTable, setCells, log });
 
 app.get('/health', (_req, res) => res.json({ ok: true, service: 'kf-whatsapp-bridge' }));
 

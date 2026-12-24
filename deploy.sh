@@ -44,7 +44,7 @@ fi
 echo "== Deploying (2-4 minutes)"
 gcloud run deploy $SERVICE --source . --region $REGION --service-account $SA \
   --allow-unauthenticated --max-instances 1 --min-instances 0 --memory 512Mi --cpu-throttling \
-  --set-env-vars LEDGER_ID=$LEDGER_ID,GRAPH_VERSION=v25.0,SCHEDULER_SA=$SA \
+  --set-env-vars LEDGER_ID=$LEDGER_ID,GRAPH_VERSION=v25.0,SCHEDULER_SA=$SA,ES_CONFIG_ID=${ES_CONFIG_ID:-},CONNECT_NUMBER=${CONNECT_NUMBER:-} \
   --set-secrets META_TOKEN=META_TOKEN:latest,APP_SECRET=APP_SECRET:latest,VERIFY_TOKEN=VERIFY_TOKEN:latest \
   --quiet
 
