@@ -3,17 +3,18 @@
 //
 //   GET  /webhook  Meta webhook verification
 //   POST /webhook  incoming messages, delivery statuses, coexistence echoes -> WA Message rows (+ Lead)
-//   POST /send     called by the KF Ledger AppSheet bot with {"id": "<WA Message id>"} -> sends via Meta
+//   POST /sweep    called every minute by Cloud Scheduler -> sends the queued WA Message rows via Meta
+//                  (AppSheet cannot call us: the Workspace policy blocks webhooks and stops the whole app loading)
 //   GET  /health   liveness
 //
 // Secrets come from environment variables (mounted from Google Secret Manager on Cloud Run):
 //   META_TOKEN    permanent system-user token (KF Ledger Bridge)
 //   APP_SECRET    Meta app secret (to check X-Hub-Signature-256)
 //   VERIFY_TOKEN  random string also entered in the Meta webhook settings
-//   BRIDGE_KEY    random string the AppSheet bot sends in the X-Bridge-Key header
 // Config:
 //   LEDGER_ID     KF Ledger spreadsheet ID
 //   GRAPH_VERSION e.g. v25.0
+//   SCHEDULER_SA  service account whose Google identity token /sweep accepts
 
 const express = require('express');
 const crypto = require('crypto');
@@ -180,7 +181,7 @@ async function handleStatus(s) {
   const msgs = await readTable('WA Message');
   const r = msgs.rows.find(x => x.get('wamid') === s.id);
   if (!r) return;
-  const order = ['queued', 'sent', 'delivered', 'read'];
+  const order = ['queued', 'sending', 'sent', 'delivered', 'read'];
   const cur = r.get('status');
   if (s.status === 'failed') {
     const e = (s.errors || [])[0] || {};
@@ -229,62 +230,88 @@ async function leadFor(waPhone, name, num, firstText) {
   return id;
 }
 
-// ---------------- outgoing (called by AppSheet bot) ----------------
-app.post('/send', async (req, res) => {
-  if (!process.env.BRIDGE_KEY || req.get('x-bridge-key') !== process.env.BRIDGE_KEY) return res.sendStatus(401);
-  const id = String((req.body || {}).id || '');
-  if (!id) return res.status(400).json({ ok: false, error: 'missing id' });
+// ---------------- outgoing (queued rows, picked up every minute) ----------------
+async function fromScheduler(req) {
+  const token = (req.get('authorization') || '').replace(/^Bearer /, '');
+  if (!token || !process.env.SCHEDULER_SA) return false;
   try {
-    const msgs = await readTable('WA Message');
-    const r = msgs.rows.find(x => x.get('id') === id);
-    if (!r) return res.status(404).json({ ok: false, error: 'message not found' });
-    if (r.get('direction') !== 'Out' || r.get('wamid')) return res.json({ ok: true, skipped: true });
-    const nums = await readTable('WA Number');
-    const num = nums.rows.find(n => n.get('id') === r.get('number_id'));
-    if (!num) return fail('number not found');
+    const t = await new google.auth.OAuth2().verifyIdToken({ idToken: token, audience: 'kf-whatsapp-bridge' });
+    const p = t.getPayload();
+    return p.email_verified === true && p.email === process.env.SCHEDULER_SA;
+  } catch (e) { return false; }
+}
 
-    let to = r.get('customer_phone').replace(/\D/g, '');
-    if (!to && r.get('lead_id')) {
-      const lead = (await readTable('Lead')).rows.find(l => l.get('id') === r.get('lead_id'));
-      to = lead ? lead.get('contact').replace(/\D/g, '') : '';
-    }
-    if (to.length === 10) to = '91' + to;
-    if (!to) return fail('no customer phone');
-
-    let payload;
-    if (r.get('template_id')) {
-      const tpl = (await readTable('WA Template')).rows.find(t => t.get('id') === r.get('template_id'));
-      if (!tpl) return fail('template not found');
-      const params = r.get('body') ? r.get('body').split('|').map(x => ({ type: 'text', text: x.trim() })) : [];
-      payload = { messaging_product: 'whatsapp', to, type: 'template',
-        template: { name: tpl.get('name'), language: { code: tpl.get('language') || 'en' },
-          components: params.length ? [{ type: 'body', parameters: params }] : [] } };
-    } else {
-      payload = { messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { preview_url: true, body: r.get('body') } };
-    }
-
-    const resp = await fetch(`${GRAPH}/${num.get('phone_number_id')}/messages`, {
-      method: 'POST', headers: { Authorization: 'Bearer ' + process.env.META_TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const j = await resp.json();
-    if (!resp.ok) {
-      const e = j.error || {};
-      return fail(`${e.code || resp.status} ${e.message || ''} ${(e.error_data || {}).details || ''}`.trim());
-    }
-    await setCells('WA Message', msgs.head, r.row, { wamid: j.messages[0].id, status: 'sent', customer_phone: to, error: '' });
-    return res.json({ ok: true, wamid: j.messages[0].id });
-
-    async function fail(msg) {
-      await setCells('WA Message', msgs.head, r.row, { status: 'failed', error: msg.slice(0, 300) });
-      log('send failed', id, msg);
-      return res.status(200).json({ ok: false, error: msg });
-    }
-  } catch (e) {
-    log('send error', e.stack || e);
-    res.status(500).json({ ok: false, error: 'server error' });
-  }
+app.post('/sweep', async (req, res) => {
+  if (!(await fromScheduler(req))) return res.sendStatus(401);
+  const job = queue.then(sendQueued);   // same line as incoming events, so two sweeps never overlap
+  queue = job.catch(() => {});
+  try { res.json({ ok: true, handled: await job }); }
+  catch (e) { log('sweep error', e.stack || e); res.sendStatus(500); }
 });
+
+async function sendQueued() {
+  const isQueued = r => r.get('direction') === 'Out' && r.get('status') === 'queued' && !r.get('wamid') && r.get('id');
+  const ids = (await readTable('WA Message')).rows.filter(isQueued).map(r => r.get('id'));
+  for (const id of ids) await sendOne(id);
+  return ids.length;
+}
+
+async function sendOne(id) {
+  // read again just before writing, so the row position is current
+  const msgs = await readTable('WA Message');
+  const r = msgs.rows.find(x => x.get('id') === id);
+  if (!r || r.get('status') !== 'queued') return;
+  // Claimed before sending: if anything breaks afterwards the row stays "sending" and is never sent twice.
+  await setCells('WA Message', msgs.head, r.row, { status: 'sending' });
+  try {
+    const { to, wamid } = await sendToMeta(r);
+    await setCells('WA Message', msgs.head, r.row, { wamid, status: 'sent', customer_phone: to, error: '' });
+    log('sent', id);
+  } catch (e) {
+    if (!e.notSent) throw e;
+    await setCells('WA Message', msgs.head, r.row, { status: 'failed', error: e.message.slice(0, 300) });
+    log('send failed', id, e.message);
+  }
+}
+
+// Throws an error marked notSent when it is certain that the customer got nothing.
+async function sendToMeta(r) {
+  const stop = msg => { throw Object.assign(new Error(msg), { notSent: true }); };
+  const num = (await readTable('WA Number')).rows.find(n => n.get('id') === r.get('number_id'));
+  if (!num || !num.get('phone_number_id')) stop('number not connected to the WhatsApp API');
+
+  let to = r.get('customer_phone').replace(/\D/g, '');
+  if (!to && r.get('lead_id')) {
+    const lead = (await readTable('Lead')).rows.find(l => l.get('id') === r.get('lead_id'));
+    to = lead ? lead.get('contact').replace(/\D/g, '') : '';
+  }
+  if (to.length === 10) to = '91' + to;
+  if (!to) stop('no customer phone');
+
+  let payload;
+  if (r.get('template_id')) {
+    const tpl = (await readTable('WA Template')).rows.find(t => t.get('id') === r.get('template_id'));
+    if (!tpl) stop('template not found');
+    const params = r.get('body') ? r.get('body').split('|').map(x => ({ type: 'text', text: x.trim() })) : [];
+    payload = { messaging_product: 'whatsapp', to, type: 'template',
+      template: { name: tpl.get('name'), language: { code: tpl.get('language') || 'en' },
+        components: params.length ? [{ type: 'body', parameters: params }] : [] } };
+  } else {
+    if (!r.get('body').trim()) stop('empty message');
+    payload = { messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { preview_url: true, body: r.get('body') } };
+  }
+
+  const resp = await fetch(`${GRAPH}/${num.get('phone_number_id')}/messages`, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + process.env.META_TOKEN, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  const j = await resp.json();
+  if (!resp.ok) {
+    const e = j.error || {};
+    stop(`${e.code || resp.status} ${e.message || ''} ${(e.error_data || {}).details || ''}`.trim());
+  }
+  return { to, wamid: j.messages[0].id };
+}
 
 app.get('/health', (_req, res) => res.json({ ok: true, service: 'kf-whatsapp-bridge' }));
 

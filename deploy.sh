@@ -12,19 +12,19 @@ LEDGER_ID=18PMXUzfN_KcZ2z5pgtuE7k9G_CBBK_5dH_8M4-1bMrw
 gcloud config set project $PROJECT >/dev/null
 echo "== Turning on the Google Cloud services the bridge needs"
 gcloud services enable run.googleapis.com secretmanager.googleapis.com sheets.googleapis.com \
-  cloudbuild.googleapis.com artifactregistry.googleapis.com
+  cloudbuild.googleapis.com artifactregistry.googleapis.com cloudscheduler.googleapis.com
 
 echo "== Service account"
 gcloud iam service-accounts describe $SA >/dev/null 2>&1 || \
   gcloud iam service-accounts create kf-bridge --display-name "KF WhatsApp Bridge"
 
 echo "== Secrets"
-for S in VERIFY_TOKEN BRIDGE_KEY META_TOKEN APP_SECRET; do
+for S in VERIFY_TOKEN META_TOKEN APP_SECRET; do
   gcloud secrets describe $S >/dev/null 2>&1 || gcloud secrets create $S --replication-policy=automatic >/dev/null
   gcloud secrets add-iam-policy-binding $S --member=serviceAccount:$SA --role=roles/secretmanager.secretAccessor >/dev/null
 done
-# the two random keys are generated here; nobody needs to type them
-for S in VERIFY_TOKEN BRIDGE_KEY; do
+# this random key is generated here; nobody needs to type it
+for S in VERIFY_TOKEN; do
   if ! gcloud secrets versions list $S --filter=state=enabled --format='value(name)' | grep -q .; then
     openssl rand -hex 24 | tr -d '\n' | gcloud secrets versions add $S --data-file=- >/dev/null
   fi
@@ -44,18 +44,21 @@ fi
 echo "== Deploying (2-4 minutes)"
 gcloud run deploy $SERVICE --source . --region $REGION --service-account $SA \
   --allow-unauthenticated --max-instances 1 --min-instances 0 --memory 512Mi --cpu-throttling \
-  --set-env-vars LEDGER_ID=$LEDGER_ID,GRAPH_VERSION=v25.0 \
-  --set-secrets META_TOKEN=META_TOKEN:latest,APP_SECRET=APP_SECRET:latest,VERIFY_TOKEN=VERIFY_TOKEN:latest,BRIDGE_KEY=BRIDGE_KEY:latest \
+  --set-env-vars LEDGER_ID=$LEDGER_ID,GRAPH_VERSION=v25.0,SCHEDULER_SA=$SA \
+  --set-secrets META_TOKEN=META_TOKEN:latest,APP_SECRET=APP_SECRET:latest,VERIFY_TOKEN=VERIFY_TOKEN:latest \
   --quiet
 
 URL=$(gcloud run services describe $SERVICE --region $REGION --format='value(status.url)')
+
+echo "== Every minute: send the queued messages"
+ACTION=create
+gcloud scheduler jobs describe kf-bridge-sweep --location $REGION >/dev/null 2>&1 && ACTION=update
+gcloud scheduler jobs $ACTION http kf-bridge-sweep --location $REGION --schedule '* * * * *' \
+  --uri "$URL/sweep" --http-method POST --attempt-deadline 60s \
+  --oidc-service-account-email $SA --oidc-token-audience kf-whatsapp-bridge --quiet >/dev/null
 echo
 echo "================ DONE ================"
 echo "Bridge URL      : $URL"
 echo "Health check    : $URL/health"
 echo "Meta webhook URL: $URL/webhook"
-echo "AppSheet bot URL: $URL/send"
 echo "Share KF Ledger (Editor) with: $SA"
-echo "Read the two keys (copy, don't share in chat):"
-echo "  gcloud secrets versions access latest --secret=VERIFY_TOKEN   # paste into Meta webhook 'Verify token'"
-echo "  gcloud secrets versions access latest --secret=BRIDGE_KEY     # paste into AppSheet bot header X-Bridge-Key"
