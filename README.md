@@ -22,7 +22,7 @@ Outgoing phone-app messages never create a Lead; they are linked to an open one 
 Do this only after Meta approves the app, and only with the owner's go-ahead for that number:
 1. Meta app: publish it; create a Facebook Login for Business configuration (login variation WhatsApp Embedded Signup, product Cloud API); add the bridge address to Allowed domains and Valid OAuth redirect URIs.
 2. Meta webhook fields: add `smb_message_echoes` and `account_update`. Leave `history` and `smb_app_state_sync` off: the bridge does not store old chats or contacts.
-3. KF Ledger, WA Number: add the number with account, phone and `assign_to`, and leave `phone_number_id` empty.
+3. KF Ledger, WA Number: add the number with account, phone and `assign_to`, and leave `phone_number_id` empty. Set `mode` to `Log only` when a team already adds this number's leads: messages are saved and linked to an existing lead, and the bridge never creates one.
 4. Open `/connect` with the phone at hand. Afterwards run `bash deploy.sh` without the two values to switch the page off.
 
 Not proven until the first live run: Meta does not say whether a Tech Provider may connect a number from its own portfolio. The page asks Meta for contact and history sync because Meta requires that within 24 hours.

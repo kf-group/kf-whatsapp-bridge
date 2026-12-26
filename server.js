@@ -118,6 +118,8 @@ async function processEvents(body) {
           for (const s of v.statuses || []) await handleStatus(s);
         } else if (ch.field === 'smb_message_echoes') {      // coexistence: replies typed on the phone app
           for (const m of v.message_echoes || []) await handleEcho(v, m);
+        } else if (ch.field === 'account_update') {          // e.g. the number was disconnected in the phone app
+          log('account_update', entry.id, v.event, v.phone_number || '');
         }
       }
     }
@@ -152,7 +154,8 @@ async function handleInbound(v, m) {
   if (!num) { log('unknown phone_number_id', v.metadata && v.metadata.phone_number_id); return; }
   const contact = (v.contacts || []).find(c => c.wa_id === m.from) || {};
   const name = (contact.profile || {}).name || '';
-  const leadId = await leadFor(m.from, name, num, describe(m).body);
+  // "Log only" numbers have a team that adds the leads itself: link to a lead that exists, never create one.
+  const leadId = await leadFor(m.from, name, num, describe(m).body, num.get('mode').trim().toLowerCase() !== 'log only');
   const d = describe(m);
   await appendRow('WA Message', msgs.head, {
     id: id8(), wamid: m.id, number_id: num.get('id'), direction: 'In',
