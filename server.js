@@ -25,6 +25,7 @@ const LEDGER_ID = process.env.LEDGER_ID || '18PMXUzfN_KcZ2z5pgtuE7k9G_CBBK_5dH_8
 const GRAPH = 'https://graph.facebook.com/' + (process.env.GRAPH_VERSION || 'v25.0');
 const REUSE_DAYS = Number(process.env.REUSE_DAYS || 30);       // reuse an open lead for this phone if newer than this
 const CUSTOMER_REUSE_DAYS = 7;                                   // existing customers: one new lead per 7 days
+const HIRING_ID = process.env.HIRING_ID || '1WamEO7tV2ETcnkb_l_jxBAl1WAN-UZVPVrdDI5hD7Hs'; // Hiring_Pipeline, read only
 const CLOSED = ['converted', 'lost', 'onboard as customer'];
 
 const app = express();
@@ -39,9 +40,9 @@ async function sheets() {
   }
   return sheetsApi;
 }
-async function readTable(name) {
+async function readTable(name, spreadsheetId = LEDGER_ID) {
   const s = await sheets();
-  const r = await s.spreadsheets.values.get({ spreadsheetId: LEDGER_ID, range: `'${name}'`, valueRenderOption: 'FORMATTED_VALUE' });
+  const r = await s.spreadsheets.values.get({ spreadsheetId, range: `'${name}'`, valueRenderOption: 'FORMATTED_VALUE' });
   const rows = r.data.values || [];
   const head = (rows[0] || []).map(String);
   return { head, rows: rows.slice(1).map((v, i) => ({ row: i + 2, v, get: k => String(v[head.indexOf(k)] ?? '') })) };
@@ -155,8 +156,10 @@ async function handleInbound(v, m) {
   const contact = (v.contacts || []).find(c => c.wa_id === m.from) || {};
   const name = (contact.profile || {}).name || '';
   // "Log only" numbers have a team that adds the leads itself: link to a lead that exists, never create one.
-  const leadId = await leadFor(m.from, name, num, describe(m).body, num.get('mode').trim().toLowerCase() !== 'log only');
   const d = describe(m);
+  const ad = m.referral || {};                               // set when the customer came from a click-to-WhatsApp ad
+  const wants = num.get('mode').trim().toLowerCase() !== 'log only' && !['reaction', 'unsupported', 'system', 'unknown'].includes(d.type);
+  const leadId = await leadFor(m.from, name, num, d.body, wants && !aboutJob(m, msgs), ad.headline || ad.body);
   await appendRow('WA Message', msgs.head, {
     id: id8(), wamid: m.id, number_id: num.get('id'), direction: 'In',
     customer_phone: m.from, customer_name: name, lead_id: leadId,
@@ -195,8 +198,29 @@ async function handleStatus(s) {
   if (order.indexOf(s.status) > order.indexOf(cur)) await setCells('WA Message', msgs.head, r.row, { status: s.status });
 }
 
+// ---------------- who is not a customer ----------------
+// Job seekers: the message, the ad they clicked, or an earlier message of theirs is about a job.
+const JOB = /\b(jobs?|vacanc(y|ies)|hiring|resume|cv|bio-?data|interview)\b|ജോലി|ഒഴിവ്/i;
+function aboutJob(m, msgs) {
+  const ad = m.referral || {}, p10 = last10(m.from);
+  return JOB.test([describe(m).body, ad.headline, ad.body].filter(Boolean).join(' ')) ||
+    msgs.rows.some(r => r.get('direction') === 'In' && !r.get('lead_id') && last10(r.get('customer_phone')) === p10 && JOB.test(r.get('body')));
+}
+// Our drivers, partners, staff and own numbers, and people already in Hiring.
+const NOT_CUSTOMERS = [['Driver', ['contact']], ['Partner', ['contact']], ['Staff Alert Numbers', ['official_number', 'personal_number']],
+  ['Lead Routing Team', ['whatsapp_numbers']], ['WA Number', ['phone']], ['Candidates', ['Phone Number'], HIRING_ID]];
+async function knownNonCustomer(p10) {
+  for (const [tab, cols, file] of NOT_CUSTOMERS) {
+    try {
+      const t = await readTable(tab, file);
+      if (t.rows.some(r => cols.some(c => r.get(c).split(/[,;/]/).some(x => last10(x) === p10)))) return tab;
+    } catch (e) { log('could not read', tab, e.message); }   // better one lead too many than a missed customer
+  }
+  return '';
+}
+
 // Find the Lead this conversation belongs to, or create one (Option 1: leads only).
-async function leadFor(waPhone, name, num, firstText, create = true) {
+async function leadFor(waPhone, name, num, firstText, create = true, adText = '') {
   const p10 = last10(waPhone);
   const leads = await readTable('Lead');
   const now = new Date();
@@ -218,6 +242,8 @@ async function leadFor(waPhone, name, num, firstText, create = true) {
     }
   }
   if (!create) return '';
+  const known = cust ? '' : await knownNonCustomer(p10);
+  if (known) { log('no lead, phone is in', known); return ''; }
   // create a new lead
   const acc = (await readTable('WA Account')).rows.find(a => a.get('id') === num.get('account_id'));
   const company = acc ? acc.get('company_id') : '';
@@ -226,10 +252,10 @@ async function leadFor(waPhone, name, num, firstText, create = true) {
     id, created_at: ist(now), customer_type: cust ? 'Existing Customer' : 'New Customer',
     customer_id: cust ? cust.get('id') : '',
     lead_name: name || (cust ? cust.get('name') : '') || ('WA ' + p10),
-    contact: p10, company_id: company, source: 'WhatsApp',
-    requirement: String(firstText || 'WhatsApp enquiry').slice(0, 300),
+    contact: p10, company_id: company, source: 'Social Media',   // same as the desk: shared evenly by lead routing
+    requirement: [adText && 'Ad: ' + adText, firstText || 'WhatsApp enquiry'].filter(Boolean).join(' | ').slice(0, 300),
     status: 'Follow-up', assigned_to: num.get('assign_to'),
-    notes: `via WhatsApp ${num.get('display_name') || ''} (${num.get('phone')}) – auto-created by KF WhatsApp Bridge`,
+    notes: `via WhatsApp ${num.get('display_name') || ''} (${num.get('phone')}) – new customer message, team to call or reply. Auto-created by KF WhatsApp Bridge`,
     'follow up date': istDate(now), wa_number_id: num.get('id')
   });
   log('new lead', id, 'for', p10);
