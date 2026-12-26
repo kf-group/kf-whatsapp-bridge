@@ -16,6 +16,7 @@
 //   LEDGER_ID     KF Ledger spreadsheet ID
 //   GRAPH_VERSION e.g. v25.0
 //   SCHEDULER_SA  service account whose Google identity token /sweep accepts
+//   CHAT_AUD, CHAT_USER  the KF WhatsApp Chat page: its OAuth client id and the account it runs as (may also call /sweep)
 
 const express = require('express');
 const crypto = require('crypto');
@@ -263,18 +264,22 @@ async function leadFor(waPhone, name, num, firstText, create = true, adText = ''
 }
 
 // ---------------- outgoing (queued rows, picked up every minute) ----------------
-async function fromScheduler(req) {
+// Two callers may ask for a sweep: the every-minute job, and the KF WhatsApp Chat page right after someone presses Send.
+async function maySweep(req) {
   const token = (req.get('authorization') || '').replace(/^Bearer /, '');
-  if (!token || !process.env.SCHEDULER_SA) return false;
-  try {
-    const t = await new google.auth.OAuth2().verifyIdToken({ idToken: token, audience: 'kf-whatsapp-bridge' });
-    const p = t.getPayload();
-    return p.email_verified === true && p.email === process.env.SCHEDULER_SA;
-  } catch (e) { return false; }
+  if (!token) return false;
+  for (const [audience, email] of [['kf-whatsapp-bridge', process.env.SCHEDULER_SA], [process.env.CHAT_AUD, process.env.CHAT_USER]]) {
+    if (!audience || !email) continue;
+    try {
+      const p = (await new google.auth.OAuth2().verifyIdToken({ idToken: token, audience })).getPayload();
+      if (p.email_verified === true && p.email === email) return true;
+    } catch (e) { /* not this caller */ }
+  }
+  return false;
 }
 
 app.post('/sweep', async (req, res) => {
-  if (!(await fromScheduler(req))) return res.sendStatus(401);
+  if (!(await maySweep(req))) return res.sendStatus(401);
   const job = queue.then(sendQueued);   // same line as incoming events, so two sweeps never overlap
   queue = job.catch(() => {});
   try { res.json({ ok: true, handled: await job }); }
