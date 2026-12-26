@@ -5,8 +5,9 @@
 //   POST /webhook  incoming messages, delivery statuses, coexistence echoes -> WA Message rows (+ Lead)
 //   POST /sweep    called every minute by Cloud Scheduler -> sends the queued WA Message rows via Meta
 //                  (AppSheet cannot call us: the Workspace policy blocks webhooks and stops the whole app loading)
-//   POST /media    the KF WhatsApp Chat page: uploads a PDF or picture to WhatsApp, answers its media id
+//   POST /media    the KF WhatsApp Chat page: uploads a PDF, picture, video or audio file to WhatsApp, answers its media id
 //   GET  /media/:id  the KF WhatsApp Chat page: reads a file that was sent or received
+//   GET  /voice    the KF WhatsApp Chat page: its voice note recorder window (voice.js)
 //   GET  /connect  page that links a phone-app number to the API (connect.js; off by default)
 //   GET  /health   liveness
 //
@@ -200,12 +201,12 @@ async function handleStatus(s) {
   const r = msgs.rows.find(x => x.get('wamid') === s.id);
   if (!r) return;
   const order = ['queued', 'sending', 'sent', 'delivered', 'read'];
-  const cur = r.get('status');
+  const cur = r.get('status'), to = s.status === 'played' ? 'read' : s.status;   // voice messages also report "played"
   if (s.status === 'failed') {
     const e = (s.errors || [])[0] || {};
     return setCells('WA Message', msgs.head, r.row, { status: 'failed', error: `${e.code || ''} ${e.title || ''} ${(e.error_data || {}).details || ''}`.trim() });
   }
-  if (order.indexOf(s.status) > order.indexOf(cur)) await setCells('WA Message', msgs.head, r.row, { status: s.status });
+  if (order.indexOf(to) > order.indexOf(cur)) await setCells('WA Message', msgs.head, r.row, { status: to });
 }
 
 // ---------------- who is not a customer ----------------
@@ -297,21 +298,27 @@ app.post('/sweep', async (req, res) => {
 
 // ---------------- files (only for the KF WhatsApp Chat page) ----------------
 const MB = 1024 * 1024;
-const SENDABLE = { 'application/pdf': ['25504446', 15 * MB], 'image/jpeg': ['ffd8ff', 5 * MB], 'image/png': ['89504e47', 5 * MB] };   // first bytes, size limit
+const MP4 = /^.{8}66747970/;
+const SENDABLE = {                                                 // first bytes (hex), size limit, file ending
+  'application/pdf': [/^25504446/, 15 * MB, 'pdf'], 'image/jpeg': [/^ffd8ff/, 5 * MB, 'jpg'], 'image/png': [/^89504e47/, 5 * MB, 'png'],
+  'video/mp4': [MP4, 16 * MB, 'mp4'], 'video/3gpp': [MP4, 16 * MB, '3gp'], 'audio/mp4': [MP4, 16 * MB, 'm4a'],
+  'audio/mpeg': [/^(494433|ff[ef])/, 16 * MB, 'mp3'], 'audio/ogg': [/^4f676753/, 16 * MB, 'ogg'],
+  'audio/aac': [/^(fff[0189]|494433)/, 16 * MB, 'aac'], 'audio/amr': [/^2321414d52/, 16 * MB, 'amr']
+};
 const bearer = () => ({ Authorization: 'Bearer ' + process.env.META_TOKEN });
 const onlyTrusted = async (req, res, next) => ((await trusted(req)) ? next() : res.sendStatus(401));
 
 app.post('/media', onlyTrusted, express.raw({ type: Object.keys(SENDABLE), limit: '16mb' }), async (req, res) => {
   try {
     const type = (req.get('content-type') || '').split(';')[0], rule = SENDABLE[type], file = req.body;
-    if (!rule || !Buffer.isBuffer(file) || !file.toString('hex', 0, 4).startsWith(rule[0])) return res.status(400).json({ error: 'only PDF, JPG and PNG files can be sent' });
+    if (!rule || !Buffer.isBuffer(file) || !rule[0].test(file.toString('hex', 0, 12))) return res.status(400).json({ error: 'WhatsApp does not take this kind of file' });
     if (file.length > rule[1]) return res.status(400).json({ error: `this file is over ${rule[1] / MB} MB` });
     const num = (await readTable('WA Number')).rows.find(n => n.get('id') === req.query.number);
     if (!num || !num.get('phone_number_id')) return res.status(400).json({ error: 'number not connected to the WhatsApp API' });
     const form = new FormData();
     form.append('messaging_product', 'whatsapp');
     form.append('type', type);
-    form.append('file', new Blob([file], { type }), 'file.' + type.split('/')[1]);
+    form.append('file', new Blob([file], { type }), 'file.' + rule[2]);
     const r = await fetch(`${GRAPH}/${num.get('phone_number_id')}/media`, { method: 'POST', headers: bearer(), body: form });
     const j = await r.json();
     if (!r.ok || !j.id) { log('media upload failed', r.status, (j.error || {}).message); return res.status(502).json({ error: 'WhatsApp did not take this file: ' + ((j.error || {}).message || r.status) }); }
@@ -381,11 +388,12 @@ async function sendToMeta(r) {
     payload = { messaging_product: 'whatsapp', to, type: 'template',
       template: { name: tpl.get('name'), language: { code: tpl.get('language') || 'en' },
         components: params.length ? [{ type: 'body', parameters: params }] : [] } };
-  } else if (['image', 'document'].includes(r.get('type'))) {
+  } else if (['image', 'document', 'video', 'audio'].includes(r.get('type'))) {
     const file = mediaOf(r.get('media_link')), text = r.get('body').trim();
     if (!file) stop('file missing');
     const part = { id: file.id };
-    if (text && text !== file.name) part.caption = text;          // without a caption the row shows the file name
+    if (text && text !== file.name && r.get('type') !== 'audio') part.caption = text;   // without a caption the row shows the file name
+    if (r.get('type') === 'audio' && file.name === 'Voice note.ogg') part.voice = true;   // recorded in the chat: shows as a voice message
     if (r.get('type') === 'document') part.filename = file.name || 'Document.pdf';
     payload = { messaging_product: 'whatsapp', recipient_type: 'individual', to, type: r.get('type'), [r.get('type')]: part };
   } else {
@@ -405,6 +413,7 @@ async function sendToMeta(r) {
   return { to, wamid: j.messages[0].id };
 }
 
+require('./voice')(app);
 require('./connect')(app, { GRAPH, readTable, setCells, log });
 
 app.get('/health', (_req, res) => res.json({ ok: true, service: 'kf-whatsapp-bridge' }));
