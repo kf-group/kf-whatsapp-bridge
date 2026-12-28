@@ -25,7 +25,7 @@ Do this only after Meta approves the app, and only with the owner's go-ahead for
 3. KF Ledger, WA Number: add the number with account, phone and `assign_to`, and leave `phone_number_id` empty. Leads: every new customer message creates one lead (company from WA Account, owner by lead routing, shown as Customer Waiting). Job seekers, drivers, partners, staff and people in Hiring never become leads. Set `mode` to `Log only` to stop lead creation for a number. Hiring_Pipeline must be shared (Viewer) with the bridge's service account.
 4. Open `/connect` with the phone at hand. Afterwards run `bash deploy.sh` without the two values to switch the page off.
 
-Not proven until the first live run: Meta does not say whether a Tech Provider may connect a number from its own portfolio. The page asks Meta for contact and history sync because Meta requires that within 24 hours.
+Meta refuses to link a number through an app of the number's own portfolio (error 3441170), so 790 and 723 are linked through the second app, KF Business Messaging (owned by KF Securities). Before the first use: put its app secret into Secret Manager as APP_SECRET_2, create its Facebook Login for Business configuration (Embedded Signup, token that never expires), run `ES_CONFIG_ID=<id> CONNECT_NUMBER=919633444790 CHAT_AUD=<id> bash deploy.sh` and then `bash connect-meta.sh 2`. The bridge keeps each linked number's key in the secret WA_NUMBER_TOKENS. The page asks Meta for contact and history sync because Meta requires that within 24 hours.
 
 ## Deploy
 Google Cloud Shell, project `kf-whatsapp-bridge`: `bash deploy.sh` (see comments in the script).

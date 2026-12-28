@@ -12,8 +12,9 @@
 //   GET  /health   liveness
 //
 // Secrets come from environment variables (mounted from Google Secret Manager on Cloud Run):
-//   META_TOKEN    permanent system-user token (KF Ledger Bridge)
+//   META_TOKEN    permanent system-user token (KF Ledger Bridge); numbers linked on /connect have their own, see tokens.js
 //   APP_SECRET    Meta app secret (to check X-Hub-Signature-256)
+//   APP_SECRET_2  the same for the second Meta app, KF Business Messaging (optional)
 //   VERIFY_TOKEN  random string also entered in the Meta webhook settings
 // Config:
 //   LEDGER_ID     KF Ledger spreadsheet ID
@@ -24,6 +25,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const { google } = require('googleapis');
+const { tokenOf, allTokens } = require('./tokens');
 
 const LEDGER_ID = process.env.LEDGER_ID || '18PMXUzfN_KcZ2z5pgtuE7k9G_CBBK_5dH_8M4-1bMrw';
 const GRAPH = 'https://graph.facebook.com/' + (process.env.GRAPH_VERSION || 'v25.0');
@@ -84,11 +86,11 @@ const log = (...a) => console.log(JSON.stringify({ t: new Date().toISOString(), 
 
 // ---------------- Meta signature check ----------------
 function signatureOk(req) {
-  const secret = process.env.APP_SECRET;
-  if (!secret) return false;
   const sig = req.get('x-hub-signature-256') || '';
-  const mac = 'sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody || '').digest('hex');
-  return sig.length === mac.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(mac));
+  return [process.env.APP_SECRET, process.env.APP_SECRET_2].filter(Boolean).some(secret => {   // one per Meta app
+    const mac = 'sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody || '').digest('hex');
+    return sig.length === mac.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(mac));
+  });
 }
 
 // ---------------- webhook verification ----------------
@@ -159,8 +161,23 @@ async function numberFor(phoneNumberId) {
   return t.rows.find(r => r.get('phone_number_id') === String(phoneNumberId));
 }
 
+// Someone changed or deleted a message they sent before. The row keeps the old text, for the record.
+// Answers the message to save as a new row when there is nothing to update (an edit of a message we never got).
+async function handleChange(m, msgs, who) {
+  const c = m[m.type] || {};
+  const r = msgs.rows.find(x => x.get('wamid') === c.original_message_id);
+  const now = m.type === 'edit' ? describe(c.message || {}) : null;
+  if (!r) return now && now.type !== 'unknown' ? { ...c.message, id: m.id, from: m.from, to: m.to, timestamp: m.timestamp } : null;
+  const old = r.get('body'), body = now ? `${now.body}\n(edited, before: ${old})` : `(deleted by ${who}) ${old}`.trim();
+  if (now ? old.startsWith(now.body + '\n(edited, before: ') : old.startsWith('(deleted by ')) return null;   // delivered twice
+  await setCells('WA Message', msgs.head, r.row, { body });
+  log(m.type, c.original_message_id);
+  return null;
+}
+
 async function handleInbound(v, m) {
   const msgs = await readTable('WA Message');
+  if (m.type === 'edit' || m.type === 'revoke') { m = await handleChange(m, msgs, 'the customer'); if (!m) return; }
   if (msgs.rows.some(r => r.get('wamid') === m.id)) return; // duplicate delivery
   const num = await numberFor(v.metadata && v.metadata.phone_number_id);
   if (!num) { log('unknown phone_number_id', v.metadata && v.metadata.phone_number_id); return; }
@@ -182,6 +199,7 @@ async function handleInbound(v, m) {
 
 async function handleEcho(v, m) { // message the business sent from the phone app (coexistence)
   const msgs = await readTable('WA Message');
+  if (m.type === 'edit' || m.type === 'revoke') { m = await handleChange(m, msgs, 'us'); if (!m) return; }
   if (msgs.rows.some(r => r.get('wamid') === m.id)) return;
   const num = await numberFor(v.metadata && v.metadata.phone_number_id);
   if (!num) return;
@@ -305,7 +323,7 @@ const SENDABLE = {                                                 // first byte
   'audio/mpeg': [/^(494433|ff[ef])/, 16 * MB, 'mp3'], 'audio/ogg': [/^4f676753/, 16 * MB, 'ogg'],
   'audio/aac': [/^(fff[0189]|494433)/, 16 * MB, 'aac'], 'audio/amr': [/^2321414d52/, 16 * MB, 'amr']
 };
-const bearer = () => ({ Authorization: 'Bearer ' + process.env.META_TOKEN });
+const bearer = token => ({ Authorization: 'Bearer ' + token });
 const onlyTrusted = async (req, res, next) => ((await trusted(req)) ? next() : res.sendStatus(401));
 
 app.post('/media', onlyTrusted, express.raw({ type: Object.keys(SENDABLE), limit: '16mb' }), async (req, res) => {
@@ -319,7 +337,7 @@ app.post('/media', onlyTrusted, express.raw({ type: Object.keys(SENDABLE), limit
     form.append('messaging_product', 'whatsapp');
     form.append('type', type);
     form.append('file', new Blob([file], { type }), 'file.' + rule[2]);
-    const r = await fetch(`${GRAPH}/${num.get('phone_number_id')}/media`, { method: 'POST', headers: bearer(), body: form });
+    const r = await fetch(`${GRAPH}/${num.get('phone_number_id')}/media`, { method: 'POST', headers: bearer(await tokenOf(num.get('phone_number_id'))), body: form });
     const j = await r.json();
     if (!r.ok || !j.id) { log('media upload failed', r.status, (j.error || {}).message); return res.status(502).json({ error: 'WhatsApp did not take this file: ' + ((j.error || {}).message || r.status) }); }
     log('media uploaded', j.id, type, file.length);
@@ -330,12 +348,16 @@ app.post('/media', onlyTrusted, express.raw({ type: Object.keys(SENDABLE), limit
 app.get('/media/:id', onlyTrusted, async (req, res) => {
   try {
     if (!/^\d+$/.test(req.params.id)) return res.sendStatus(400);
-    const r = await fetch(`${GRAPH}/${req.params.id}`, { headers: bearer() });
-    if (!r.ok) return res.sendStatus(404);                         // WhatsApp keeps files for a limited time only
+    let r, token;
+    for (token of await allTokens()) {                             // only the number that got the file may read it
+      r = await fetch(`${GRAPH}/${req.params.id}`, { headers: bearer(token) });
+      if (r.ok) break;
+    }
+    if (!r || !r.ok) return res.sendStatus(404);                         // WhatsApp keeps files for a limited time only
     const info = await r.json();
     if (Number(info.file_size) > 16 * MB) return res.sendStatus(413);
     if (!/(^|\.)(fbsbx|facebook|fbcdn|whatsapp)\.(com|net)$/.test(new URL(info.url).hostname)) throw new Error('unexpected media host');   // the token goes to Meta only
-    const f = await fetch(info.url, { headers: bearer() });
+    const f = await fetch(info.url, { headers: bearer(token) });
     if (!f.ok) return res.sendStatus(404);
     res.type(String(info.mime_type || 'application/octet-stream').split(';')[0]).send(Buffer.from(await f.arrayBuffer()));
   } catch (e) { log('media read error', e.stack || e); res.sendStatus(500); }
@@ -401,8 +423,9 @@ async function sendToMeta(r) {
     payload = { messaging_product: 'whatsapp', recipient_type: 'individual', to, type: 'text', text: { preview_url: true, body: r.get('body') } };
   }
 
+  const token = await tokenOf(num.get('phone_number_id')).catch(e => stop(e.message));
   const resp = await fetch(`${GRAPH}/${num.get('phone_number_id')}/messages`, {
-    method: 'POST', headers: { Authorization: 'Bearer ' + process.env.META_TOKEN, 'Content-Type': 'application/json' },
+    method: 'POST', headers: { ...bearer(token), 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
   });
   const j = await resp.json();

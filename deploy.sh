@@ -19,10 +19,12 @@ gcloud iam service-accounts describe $SA >/dev/null 2>&1 || \
   gcloud iam service-accounts create kf-bridge --display-name "KF WhatsApp Bridge"
 
 echo "== Secrets"
-for S in VERIFY_TOKEN META_TOKEN APP_SECRET; do
+for S in VERIFY_TOKEN META_TOKEN APP_SECRET APP_SECRET_2 WA_NUMBER_TOKENS; do
   gcloud secrets describe $S >/dev/null 2>&1 || gcloud secrets create $S --replication-policy=automatic >/dev/null
   gcloud secrets add-iam-policy-binding $S --member=serviceAccount:$SA --role=roles/secretmanager.secretAccessor >/dev/null
 done
+# the bridge itself keeps the key of each number that is linked on the /connect page here
+gcloud secrets add-iam-policy-binding WA_NUMBER_TOKENS --member=serviceAccount:$SA --role=roles/secretmanager.secretVersionAdder >/dev/null
 # this random key is generated here; nobody needs to type it
 for S in VERIFY_TOKEN; do
   if ! gcloud secrets versions list $S --filter=state=enabled --format='value(name)' | grep -q .; then
@@ -41,11 +43,19 @@ if [ -n "$MISSING" ]; then
   exit 0
 fi
 
+# second Meta app (KF Business Messaging, owned by KF Securities): links 790 and 723
+SECRETS=META_TOKEN=META_TOKEN:latest,APP_SECRET=APP_SECRET:latest,VERIFY_TOKEN=VERIFY_TOKEN:latest
+if gcloud secrets versions list APP_SECRET_2 --filter=state=enabled --format='value(name)' | grep -q .; then
+  SECRETS=$SECRETS,APP_SECRET_2=APP_SECRET_2:latest,CONNECT_APP_SECRET=APP_SECRET_2:latest
+else
+  echo "Note: APP_SECRET_2 has no value yet, so the connect page stays off."
+fi
+
 echo "== Deploying (2-4 minutes)"
 gcloud run deploy $SERVICE --source . --region $REGION --service-account $SA \
   --allow-unauthenticated --max-instances 1 --min-instances 0 --memory 512Mi --cpu-throttling \
-  --set-env-vars LEDGER_ID=$LEDGER_ID,GRAPH_VERSION=v25.0,SCHEDULER_SA=$SA,ES_CONFIG_ID=${ES_CONFIG_ID:-},CONNECT_NUMBER=${CONNECT_NUMBER:-},CHAT_AUD=${CHAT_AUD:-},CHAT_USER=ops@kfsecurities.com \
-  --set-secrets META_TOKEN=META_TOKEN:latest,APP_SECRET=APP_SECRET:latest,VERIFY_TOKEN=VERIFY_TOKEN:latest \
+  --set-env-vars LEDGER_ID=$LEDGER_ID,GRAPH_VERSION=v25.0,SCHEDULER_SA=$SA,ES_CONFIG_ID=${ES_CONFIG_ID:-},CONNECT_NUMBER=${CONNECT_NUMBER:-},CONNECT_APP_ID=1644634773653779,NUMBER_TOKENS_SECRET=projects/$PROJECT/secrets/WA_NUMBER_TOKENS,CHAT_AUD=${CHAT_AUD:-},CHAT_USER=ops@kfsecurities.com \
+  --set-secrets $SECRETS \
   --quiet
 
 URL=$(gcloud run services describe $SERVICE --region $REGION --format='value(status.url)')

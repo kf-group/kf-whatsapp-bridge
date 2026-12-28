@@ -7,16 +7,19 @@
 // Config:
 //   ES_CONFIG_ID    Facebook Login for Business configuration (login variation: WhatsApp Embedded Signup)
 //   CONNECT_NUMBER  the only number this page may connect, with country code, e.g. 919633444790
-//   APP_ID          Meta app ID
+//   CONNECT_APP_ID, CONNECT_APP_SECRET  the Meta app that links the number. Meta refuses an app that belongs to the
+//                   same business portfolio as the number (error 3441170), so 790 and 723 need KF Business Messaging.
 //
 // It never calls Meta's /register: that would take the number away from the phone app.
+
+const tokens = require('./tokens');
 
 const digits = x => String(x || '').replace(/\D/g, '');
 const last10 = x => digits(x).slice(-10);
 
 module.exports = function connect(app, { GRAPH, readTable, setCells, log }) {
-  const { ES_CONFIG_ID, CONNECT_NUMBER, APP_ID = '1440334080985489', APP_SECRET, META_TOKEN } = process.env;
-  const on = /^\d+$/.test(ES_CONFIG_ID || '') && /^\d{11,15}$/.test(CONNECT_NUMBER || '');
+  const { ES_CONFIG_ID, CONNECT_NUMBER, CONNECT_APP_ID: APP_ID, CONNECT_APP_SECRET: APP_SECRET } = process.env;
+  const on = /^\d+$/.test(APP_ID || '') && Boolean(APP_SECRET) && /^\d+$/.test(ES_CONFIG_ID || '') && /^\d{11,15}$/.test(CONNECT_NUMBER || '');
 
   async function graph(path, { token, method = 'GET', body } = {}) {
     const r = await fetch(`${GRAPH}/${path}`, {
@@ -33,20 +36,25 @@ module.exports = function connect(app, { GRAPH, readTable, setCells, log }) {
     return { head: t.head, row: t.rows.find(r => last10(r.get('phone')) === last10(CONNECT_NUMBER)) };
   }
 
-  // The popup's code lasts 30 seconds and works once. Our own permanent token is the fallback, because
-  // the number belongs to our own business portfolio; it is also what makes "Try again" possible.
-  async function tokenFor(code) {
-    if (!code) return META_TOKEN;
-    try {
+  // The popup's code lasts 30 seconds and works once. The token it gives is kept in memory for "Try again",
+  // and in Secret Manager once we know that it belongs to the right number.
+  const waiting = {};
+  async function tokenFor(waba, code) {
+    if (code) {
       const q = new URLSearchParams({ client_id: APP_ID, client_secret: APP_SECRET, code });
-      return (await graph('oauth/access_token?' + q)).access_token || META_TOKEN;
-    } catch (e) { log('connect: code exchange failed, using our own token.', e.message); return META_TOKEN; }
+      waiting[waba] = (await graph('oauth/access_token?' + q)).access_token;
+    }
+    const { row } = waiting[waba] ? {} : await ledgerRow();
+    const id = row && row.get('phone_number_id');
+    const token = waiting[waba] || (id && await tokens.has(id) && await tokens.tokenOf(id));
+    if (!token) throw new Error('The time for this step ran out. Press "Connect this number" again.');
+    return token;
   }
 
   async function finish({ waba_id, code }) {
     if (!/^\d{5,25}$/.test(String(waba_id))) throw new Error('Meta did not return the WhatsApp account. Try again.');
     if (code !== undefined && typeof code !== 'string') throw new Error('Unexpected reply from Meta. Try again.');
-    const token = await tokenFor(code);
+    const token = await tokenFor(waba_id, code);
 
     const list = await graph(`${waba_id}/phone_numbers?fields=id,display_phone_number,is_on_biz_app,platform_type&limit=100`, { token });
     const num = (list.data || []).find(n => digits(n.display_phone_number) === CONNECT_NUMBER);
@@ -58,6 +66,7 @@ module.exports = function connect(app, { GRAPH, readTable, setCells, log }) {
     const { head, row } = await ledgerRow();
     if (!row) throw new Error('Add this number to WA Number in KF Ledger first, then press Try again.');
 
+    await tokens.save(num.id, token);
     await graph(`${waba_id}/subscribed_apps`, { token, method: 'POST' });
 
     // Meta wants both of these asked for within 24 hours, and allows each only once.
@@ -69,14 +78,9 @@ module.exports = function connect(app, { GRAPH, readTable, setCells, log }) {
       } catch (e) { notes.push(`${what} sync: ${e.message}`); log('connect:', sync_type, e.message); }
     }
 
-    // Everyday sending uses our own token, so make sure it can reach the number.
-    if (token !== META_TOKEN) {
-      try { await graph(`${num.id}?fields=id`, { token: META_TOKEN }); }
-      catch (e) { notes.push('KF Ledger cannot send from this number yet: give the KF Ledger Bridge system user access to this WhatsApp account in Meta.'); }
-    }
-
     // Last step: from here on the bridge accepts and sends messages for this number.
     await setCells('WA Number', head, row.row, { phone_number_id: num.id, status: 'active' });
+    delete waiting[waba_id];
     log('connect: number connected', num.id);
     return { ok: true, phone: num.display_phone_number, notes };
   }
