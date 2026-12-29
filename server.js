@@ -37,7 +37,7 @@ const HIRING_ID = process.env.HIRING_ID || '1WamEO7tV2ETcnkb_l_jxBAl1WAN-UZVPVrd
 const CLOSED = ['converted', 'lost', 'onboard as customer'];
 
 const app = express();
-app.use(express.json({ limit: '2mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
+app.use(express.json({ limit: '5mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 
 // ---------------- Google Sheets helpers ----------------
 let sheetsApi;
@@ -127,6 +127,8 @@ async function processEvents(body) {
           for (const s of v.statuses || []) await handleStatus(s);
         } else if (ch.field === 'smb_message_echoes') {      // coexistence: replies typed on the phone app
           for (const m of v.message_echoes || []) await handleEcho(v, m);
+        } else if (ch.field === 'history') {                 // coexistence: chats from before the number was connected
+          await handleHistory(v);
         } else if (ch.field === 'account_update') {          // e.g. the number was disconnected in the phone app
           log('account_update', entry.id, v.event, v.phone_number || '');
         }
@@ -195,7 +197,7 @@ async function handleInbound(v, m) {
   const d = describe(m);
   const ad = m.referral || {};                               // set when the customer came from a click-to-WhatsApp ad
   const wants = num.get('mode').trim().toLowerCase() !== 'log only' && !['reaction', 'unsupported', 'system', 'unknown'].includes(d.type);
-  const leadId = await leadFor(m.from, name, num, d.body, wants && !aboutJob(m, msgs), ad.headline || ad.body, uid);
+  const leadId = await leadFor(m.from, name, num, d.body, wants && !aboutJob(m, msgs) && !(d.type === 'text' && !m.referral && plainReply(d.body)), ad.headline || ad.body, uid);
   await appendRow('WA Message', msgs.head, {
     id: id8(), wamid: m.id, number_id: num.get('id'), direction: 'In',
     customer_phone: m.from, customer_name: [name, idTag(uid)].filter(Boolean).join(' '), lead_id: leadId,
@@ -236,7 +238,54 @@ async function handleStatus(s) {
   if (order.indexOf(to) > order.indexOf(cur)) await setCells('WA Message', msgs.head, r.row, { status: to });
 }
 
+// Old chats, sent once by Meta after a number is linked with "share chats". They only go to the tab "WA History",
+// which the chat page shows above the live messages: no lead, no alert and no reply ever comes from them.
+const HISTORY = ['wamid', 'number_id', 'customer_phone', 'direction', 'type', 'body', 'media_link', 'status', 'timestamp'];
+async function handleHistory(v) {
+  const meta = v.metadata || {}, own = String(meta.display_phone_number || '').replace(/\D/g, '');
+  const num = await numberFor(meta.phone_number_id) ||       // the id is saved at the end of linking, old chats may come before that
+    (own && (await readTable('WA Number')).rows.find(r => r.get('phone').replace(/\D/g, '') === own));
+  if (!num) return log('history: unknown number', meta.phone_number_id);
+  const old = await readTable('WA History'), row = new Map(old.rows.map(r => [r.get('wamid'), r]));
+  const live = new Set((await readTable('WA Message')).rows.map(r => r.get('wamid')));
+  const add = new Map(), change = [];
+  const take = (m, phone) => {
+    if (!m.id || live.has(m.id) || ['system', 'unsupported', 'errors'].includes(m.type)) return;
+    const d = m.type === 'media_placeholder' ? { type: 'media', body: '' } : describe(m), known = add.get(m.id) || row.get(m.id);
+    if (known) {                                              // files of the last 14 days follow in an event of their own
+      const type = known.get ? known.get('type') : known.type;
+      if (type !== 'media' || d.type === 'media') return;
+      const now = { type: d.type, body: d.body, media_link: d.media || '' };
+      return known.get ? change.push([known.row, now]) : Object.assign(known, now);
+    }
+    const out = last10(m.from) === last10(own);
+    phone = phone || (out ? m.to : m.from);
+    if (!/^\d{8,15}$/.test(phone || '')) return;               // hidden number: nothing to file it under
+    add.set(m.id, { wamid: m.id, number_id: num.get('id'), customer_phone: phone, direction: out ? 'Out' : 'In', type: d.type, body: d.body,
+      media_link: d.media || '', status: ((m.history_context || {}).status || '').toLowerCase(), timestamp: ist(new Date(Number(m.timestamp) * 1000)) });
+  };
+  for (const h of v.history || []) {
+    for (const e of h.errors || []) log('history: not shared', e.code, e.title || e.message);
+    for (const t of h.threads || []) for (const m of t.messages || []) take(m, t.id);
+    if (h.metadata) log('history: phase', h.metadata.phase, 'chunk', h.metadata.chunk_order, 'progress', h.metadata.progress);
+  }
+  for (const m of v.messages || []) take(m);
+  const s = await sheets();
+  for (const [n, now] of change) await setCells('WA History', old.head, n, now);
+  // RAW: these texts are stored as they are and never read as a formula
+  if (add.size) await s.spreadsheets.values.append({ spreadsheetId: LEDGER_ID, range: "'WA History'!A1", valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS',
+    requestBody: { values: [...add.values()].map(o => old.head.map(h => o[h] ?? '')) } });
+  log('history: saved', add.size, 'updated', change.length);
+}
+
 // ---------------- who is not a customer ----------------
+// "Ok", "Thank you sir", a thumbs-up: an answer, not an enquiry. It joins an open lead but never starts a new one.
+const PLAIN = new Set(('ok okay okey oky k kk okk thanks thank you thankyou thx tnx tq ty so much very done noted sure fine good great super nice welcome ' +
+  'yes no yeah ya yep nope alright received its it s all right problem sir madam mam maam mem bro chetta chechi ശരി നന്ദി ഓക്കെ ഓകെ ഒക്കെ').split(' '));
+function plainReply(text) {
+  if (!text.trim() || text.includes('?')) return false;
+  return (text.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || []).every(w => PLAIN.has(w));   // only emojis or signs also counts
+}
 // Job seekers: the message, the ad they clicked, or an earlier message of theirs is about a job.
 const JOB = /\b(jobs?|vacanc(y|ies)|hiring|resume|cv|bio-?data|interview)\b|ജോലി|ഒഴിവ്/i;
 function aboutJob(m, msgs) {

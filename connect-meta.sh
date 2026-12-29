@@ -18,7 +18,7 @@ echo "Set webhook on the app:"
 curl -sS -X POST "$GRAPH/$APP_ID/subscriptions" -K - <<EOF
 data-urlencode = "object=whatsapp_business_account"
 data-urlencode = "callback_url=$URL/webhook"
-data-urlencode = "fields=messages,smb_message_echoes,account_update"
+data-urlencode = "fields=messages,smb_message_echoes,account_update,history"
 data-urlencode = "verify_token=$(key VERIFY_TOKEN)"
 data-urlencode = "access_token=$APP_ID|$(key $SECRET)"
 EOF
