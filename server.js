@@ -303,7 +303,8 @@ async function foundIn(tabs, p10) {
   for (const [tab, cols, file] of tabs) {
     try {
       const t = await readTable(tab, file);
-      if (t.rows.some(r => cols.some(c => r.get(c).split(/[,;/]/).some(x => last10(x) === p10)))) return tab;
+      // some customers were added to WA Number by hand: only WAN- rows are our own numbers
+      if (t.rows.some(r => (tab !== 'WA Number' || r.get('id').startsWith('WAN-')) && cols.some(c => r.get(c).split(/[,;/]/).some(x => last10(x) === p10)))) return tab;
     } catch (e) { log('could not read', tab, e.message); }   // better one lead too many than a missed customer
   }
   return '';
