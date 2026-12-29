@@ -24,6 +24,8 @@
 
 const express = require('express');
 const crypto = require('crypto');
+const fs = require('fs/promises');
+const path = require('path');
 const { google } = require('googleapis');
 const { tokenOf, allTokens } = require('./tokens');
 
@@ -340,6 +342,15 @@ const SENDABLE = {                                                 // first byte
 const bearer = token => ({ Authorization: 'Bearer ' + token });
 const onlyTrusted = async (req, res, next) => ((await trusted(req)) ? next() : res.sendStatus(401));
 
+async function toMeta(num, file, type, ending) {                   // gives a file to WhatsApp; the answer holds its media id
+  const form = new FormData();
+  form.append('messaging_product', 'whatsapp');
+  form.append('type', type);
+  form.append('file', new Blob([file], { type }), 'file.' + ending);
+  const r = await fetch(`${GRAPH}/${num.get('phone_number_id')}/media`, { method: 'POST', headers: bearer(await tokenOf(num.get('phone_number_id'))), body: form });
+  return { r, j: await r.json() };
+}
+
 app.post('/media', onlyTrusted, express.raw({ type: Object.keys(SENDABLE), limit: '16mb' }), async (req, res) => {
   try {
     const type = (req.get('content-type') || '').split(';')[0], rule = SENDABLE[type], file = req.body;
@@ -347,12 +358,7 @@ app.post('/media', onlyTrusted, express.raw({ type: Object.keys(SENDABLE), limit
     if (file.length > rule[1]) return res.status(400).json({ error: `this file is over ${rule[1] / MB} MB` });
     const num = (await readTable('WA Number')).rows.find(n => n.get('id') === req.query.number);
     if (!num || !num.get('phone_number_id')) return res.status(400).json({ error: 'number not connected to the WhatsApp API' });
-    const form = new FormData();
-    form.append('messaging_product', 'whatsapp');
-    form.append('type', type);
-    form.append('file', new Blob([file], { type }), 'file.' + rule[2]);
-    const r = await fetch(`${GRAPH}/${num.get('phone_number_id')}/media`, { method: 'POST', headers: bearer(await tokenOf(num.get('phone_number_id'))), body: form });
-    const j = await r.json();
+    const { r, j } = await toMeta(num, file, type, rule[2]);
     if (!r.ok || !j.id) { log('media upload failed', r.status, (j.error || {}).message); return res.status(502).json({ error: 'WhatsApp did not take this file: ' + ((j.error || {}).message || r.status) }); }
     log('media uploaded', j.id, type, file.length);
     res.json({ id: j.id });
@@ -392,7 +398,7 @@ async function sendOne(id) {
   // Claimed before sending: if anything breaks afterwards the row stays "sending" and is never sent twice.
   await setCells('WA Message', msgs.head, r.row, { status: 'sending' });
   try {
-    const { to, wamid } = await sendToMeta(r);
+    const { to, wamid } = await sendToMeta(r, msgs);
     await setCells('WA Message', msgs.head, r.row, { wamid, status: 'sent', customer_phone: to, error: '' });
     log('sent', id);
   } catch (e) {
@@ -403,7 +409,7 @@ async function sendOne(id) {
 }
 
 // Throws an error marked notSent when it is certain that the customer got nothing.
-async function sendToMeta(r) {
+async function sendToMeta(r, msgs) {
   const stop = msg => { throw Object.assign(new Error(msg), { notSent: true }); };
   const num = (await readTable('WA Number')).rows.find(n => n.get('id') === r.get('number_id'));
   if (!num || !num.get('phone_number_id')) stop('number not connected to the WhatsApp API');
@@ -425,7 +431,15 @@ async function sendToMeta(r) {
       template: { name: tpl.get('name'), language: { code: tpl.get('language') || 'en' },
         components: params.length ? [{ type: 'body', parameters: params }] : [] } };
   } else if (['image', 'document', 'video', 'audio'].includes(r.get('type'))) {
-    const file = mediaOf(r.get('media_link')), text = r.get('body').trim();
+    let file = mediaOf(r.get('media_link'));
+    const text = r.get('body').trim(), card = r.get('media_link').match(/^kfgo-card:([A-Z]+)$/);
+    if (card) {                                                      // a route card kept in the cards folder
+      const name = `kfGo_Route_Card_${card[1]}.png`, png = await fs.readFile(path.join(__dirname, 'cards', name)).catch(() => stop('no such route card'));
+      const up = await toMeta(num, png, 'image/png', 'png').catch(e => stop('card upload: ' + e.message));
+      if (!up.r.ok || !up.j.id) stop('card upload: ' + ((up.j.error || {}).message || up.r.status));
+      file = { id: up.j.id, name };
+      await setCells('WA Message', msgs.head, r.row, { media_link: mediaLink(file.id, name) });
+    }
     if (!file) stop('file missing');
     const part = { id: file.id };
     if (text && text !== file.name && r.get('type') !== 'audio') part.caption = text;   // without a caption the row shows the file name
