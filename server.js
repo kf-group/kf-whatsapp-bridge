@@ -175,22 +175,28 @@ async function handleChange(m, msgs, who) {
   return null;
 }
 
+// A customer with a WhatsApp username can hide the phone number. Meta then sends only an ID like "IN.925870496910941".
+// We keep that ID in brackets behind the name and leave the phone empty: the chat page would take its digits for a phone.
+const idTag = uid => (uid ? `[${uid}]` : '');
+
 async function handleInbound(v, m) {
   const msgs = await readTable('WA Message');
   if (m.type === 'edit' || m.type === 'revoke') { m = await handleChange(m, msgs, 'the customer'); if (!m) return; }
   if (msgs.rows.some(r => r.get('wamid') === m.id)) return; // duplicate delivery
   const num = await numberFor(v.metadata && v.metadata.phone_number_id);
   if (!num) { log('unknown phone_number_id', v.metadata && v.metadata.phone_number_id); return; }
-  const contact = (v.contacts || []).find(c => c.wa_id === m.from) || {};
-  const name = (contact.profile || {}).name || '';
+  const uid = m.from ? '' : m.from_user_id || '';
+  const contact = (v.contacts || []).find(c => (uid ? c.user_id === uid : c.wa_id === m.from)) || {};
+  const profile = contact.profile || {};
+  const name = [profile.name, uid && profile.username && '@' + profile.username].filter(Boolean).join(' ');
   // "Log only" numbers have a team that adds the leads itself: link to a lead that exists, never create one.
   const d = describe(m);
   const ad = m.referral || {};                               // set when the customer came from a click-to-WhatsApp ad
   const wants = num.get('mode').trim().toLowerCase() !== 'log only' && !['reaction', 'unsupported', 'system', 'unknown'].includes(d.type);
-  const leadId = await leadFor(m.from, name, num, d.body, wants && !aboutJob(m, msgs), ad.headline || ad.body);
+  const leadId = await leadFor(m.from, name, num, d.body, wants && !aboutJob(m, msgs), ad.headline || ad.body, uid);
   await appendRow('WA Message', msgs.head, {
     id: id8(), wamid: m.id, number_id: num.get('id'), direction: 'In',
-    customer_phone: m.from, customer_name: name, lead_id: leadId,
+    customer_phone: m.from, customer_name: [name, idTag(uid)].filter(Boolean).join(' '), lead_id: leadId,
     type: d.type, body: d.body, media_link: d.media || '', sent_by: '', status: 'received',
     timestamp: ist(new Date(Number(m.timestamp) * 1000))
   });
@@ -204,11 +210,12 @@ async function handleEcho(v, m) { // message the business sent from the phone ap
   const num = await numberFor(v.metadata && v.metadata.phone_number_id);
   if (!num) return;
   // Staff also message drivers, colleagues and vendors from the phone: never create a Lead from an outgoing message.
-  const leadId = await leadFor(m.to, '', num, '', false);
+  const uid = m.to ? '' : m.to_user_id || '';
+  const leadId = await leadFor(m.to, '', num, '', false, '', uid);
   const d = describe(m);
   await appendRow('WA Message', msgs.head, {
     id: id8(), wamid: m.id, number_id: num.get('id'), direction: 'Out',
-    customer_phone: m.to, customer_name: '', lead_id: leadId, type: d.type, body: d.body,
+    customer_phone: m.to, customer_name: idTag(uid), lead_id: leadId, type: d.type, body: d.body,
     media_link: d.media || '', sent_by: 'Phone app', status: 'sent',
     timestamp: ist(new Date(Number(m.timestamp) * 1000))
   });
@@ -231,9 +238,10 @@ async function handleStatus(s) {
 // Job seekers: the message, the ad they clicked, or an earlier message of theirs is about a job.
 const JOB = /\b(jobs?|vacanc(y|ies)|hiring|resume|cv|bio-?data|interview)\b|ജോലി|ഒഴിവ്/i;
 function aboutJob(m, msgs) {
-  const ad = m.referral || {}, p10 = last10(m.from);
+  const ad = m.referral || {}, p10 = last10(m.from), tag = m.from ? '' : idTag(m.from_user_id);
+  const same = r => (tag ? r.get('customer_name').endsWith(tag) : p10 && last10(r.get('customer_phone')) === p10);
   return JOB.test([describe(m).body, ad.headline, ad.body].filter(Boolean).join(' ')) ||
-    msgs.rows.some(r => r.get('direction') === 'In' && !r.get('lead_id') && last10(r.get('customer_phone')) === p10 && JOB.test(r.get('body')));
+    msgs.rows.some(r => r.get('direction') === 'In' && !r.get('lead_id') && same(r) && JOB.test(r.get('body')));
 }
 // Our drivers, partners, staff and own numbers, and people already in Hiring.
 const NOT_CUSTOMERS = [['Driver', ['contact']], ['Partner', ['contact']], ['Staff Alert Numbers', ['official_number', 'personal_number']],
@@ -249,11 +257,13 @@ async function knownNonCustomer(p10) {
 }
 
 // Find the Lead this conversation belongs to, or create one (Option 1: leads only).
-async function leadFor(waPhone, name, num, firstText, create = true, adText = '') {
+async function leadFor(waPhone, name, num, firstText, create = true, adText = '', uid = '') {
   const p10 = last10(waPhone);
   const leads = await readTable('Lead');
   const now = new Date();
-  const mine = leads.rows.filter(r => last10(r.get('contact')) === p10 && p10.length === 10)
+  // hidden number: the leads of this person's earlier messages
+  const earlier = new Set(uid ? (await readTable('WA Message')).rows.filter(r => r.get('lead_id') && r.get('customer_name').endsWith(idTag(uid))).map(r => r.get('lead_id')) : []);
+  const mine = leads.rows.filter(r => (uid ? earlier.has(r.get('id')) : last10(r.get('contact')) === p10 && p10.length === 10))
     .map(r => ({ r, at: parseIst(r.get('created_at')) || new Date(0) }))
     .sort((a, b) => b.at - a.at);
 
@@ -271,7 +281,7 @@ async function leadFor(waPhone, name, num, firstText, create = true, adText = ''
     }
   }
   if (!create) return '';
-  const known = cust ? '' : await knownNonCustomer(p10);
+  const known = cust || uid ? '' : await knownNonCustomer(p10);
   if (known) { log('no lead, phone is in', known); return ''; }
   // create a new lead
   const acc = (await readTable('WA Account')).rows.find(a => a.get('id') === num.get('account_id'));
@@ -280,14 +290,14 @@ async function leadFor(waPhone, name, num, firstText, create = true, adText = ''
   await appendRow('Lead', leads.head, {
     id, created_at: ist(now), customer_type: cust ? 'Existing Customer' : 'New Customer',
     customer_id: cust ? cust.get('id') : '',
-    lead_name: name || (cust ? cust.get('name') : '') || ('WA ' + p10),
+    lead_name: name || (cust ? cust.get('name') : '') || ('WA ' + (uid || p10)),
     contact: p10, company_id: company, source: 'Social Media',   // same as the desk: shared evenly by lead routing
     requirement: [adText && 'Ad: ' + adText, firstText || 'WhatsApp enquiry'].filter(Boolean).join(' | ').slice(0, 300),
     status: 'Follow-up', assigned_to: num.get('assign_to'),
-    notes: `via WhatsApp ${num.get('display_name') || ''} (${num.get('phone')}) – new customer message, team to call or reply. Auto-created by KF WhatsApp Bridge`,
+    notes: `via WhatsApp ${num.get('display_name') || ''} (${num.get('phone')}) – new customer message, ${uid ? 'phone number hidden by the customer: reply on the WhatsApp phone and ask for the number' : 'team to call or reply'}. Auto-created by KF WhatsApp Bridge`,
     'follow up date': istDate(now), wa_number_id: num.get('id')
   });
-  log('new lead', id, 'for', p10);
+  log('new lead', id, 'for', uid || p10);
   return id;
 }
 
