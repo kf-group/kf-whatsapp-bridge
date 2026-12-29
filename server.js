@@ -243,11 +243,13 @@ function aboutJob(m, msgs) {
   return JOB.test([describe(m).body, ad.headline, ad.body].filter(Boolean).join(' ')) ||
     msgs.rows.some(r => r.get('direction') === 'In' && !r.get('lead_id') && same(r) && JOB.test(r.get('body')));
 }
-// Our drivers, partners, staff and own numbers, and people already in Hiring.
-const NOT_CUSTOMERS = [['Driver', ['contact']], ['Partner', ['contact']], ['Staff Alert Numbers', ['official_number', 'personal_number']],
-  ['Lead Routing Team', ['whatsapp_numbers']], ['WA Number', ['phone']], ['Candidates', ['Phone Number'], HIRING_ID]];
-async function knownNonCustomer(p10) {
-  for (const [tab, cols, file] of NOT_CUSTOMERS) {
+// Staff and our own numbers: never a lead, even when the number is also saved as a customer.
+const OURS = [['Staff Alert Numbers', ['official_number', 'personal_number']], ['Lead Routing Team', ['whatsapp_numbers']], ['WA Number', ['phone']]];
+// Drivers, partners and people already in Hiring: no lead, unless they are also a customer.
+const NOT_CUSTOMERS = [['Driver', ['contact']], ['Partner', ['contact']], ['Candidates', ['Phone Number'], HIRING_ID]];
+async function foundIn(tabs, p10) {
+  if (p10.length !== 10) return '';
+  for (const [tab, cols, file] of tabs) {
     try {
       const t = await readTable(tab, file);
       if (t.rows.some(r => cols.some(c => r.get(c).split(/[,;/]/).some(x => last10(x) === p10)))) return tab;
@@ -259,6 +261,8 @@ async function knownNonCustomer(p10) {
 // Find the Lead this conversation belongs to, or create one (Option 1: leads only).
 async function leadFor(waPhone, name, num, firstText, create = true, adText = '', uid = '') {
   const p10 = last10(waPhone);
+  const ours = await foundIn(OURS, p10);
+  if (ours) { log('no lead, phone is in', ours); return ''; }
   const leads = await readTable('Lead');
   const now = new Date();
   // hidden number: the leads of this person's earlier messages
@@ -281,7 +285,7 @@ async function leadFor(waPhone, name, num, firstText, create = true, adText = ''
     }
   }
   if (!create) return '';
-  const known = cust || uid ? '' : await knownNonCustomer(p10);
+  const known = cust || uid ? '' : await foundIn(NOT_CUSTOMERS, p10);
   if (known) { log('no lead, phone is in', known); return ''; }
   // create a new lead
   const acc = (await readTable('WA Account')).rows.find(a => a.get('id') === num.get('account_id'));
