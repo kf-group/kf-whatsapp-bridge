@@ -43,18 +43,32 @@ if [ -n "$MISSING" ]; then
   exit 0
 fi
 
-# second Meta app (KF Business Messaging, owned by KF Securities): links 790 and 723
+# Which Meta app links the number on the /connect page. Meta refuses an app of the business that owns the number, so:
+#   790, 723 (owned by kfGo)      second app, KF Business Messaging, owned by KF Securities (default)
+#   704 (owned by KF Securities)  first app, KF Group Messaging, owned by kfGo:  CONNECT_APP=1
 SECRETS=META_TOKEN=META_TOKEN:latest,APP_SECRET=APP_SECRET:latest,VERIFY_TOKEN=VERIFY_TOKEN:latest
-if gcloud secrets versions list APP_SECRET_2 --filter=state=enabled --format='value(name)' | grep -q .; then
+case "${CONNECT_NUMBER:-}:${CONNECT_APP:-2}" in
+  919633444704:2) echo "STOP: 704 needs CONNECT_APP=1"; exit 1;;
+  919633444790:1|919633444723:1) echo "STOP: 790 and 723 need the second app, leave CONNECT_APP out"; exit 1;;
+  *:1|*:2) ;;
+  *) echo "STOP: CONNECT_APP is 1 or 2"; exit 1;;
+esac
+if [ "${CONNECT_APP:-2}" = 1 ]; then
+  CONNECT_APP_ID=1440334080985489
+  SECRETS=$SECRETS,CONNECT_APP_SECRET=APP_SECRET:latest
+  gcloud secrets versions list APP_SECRET_2 --filter=state=enabled --format='value(name)' | grep -q . && SECRETS=$SECRETS,APP_SECRET_2=APP_SECRET_2:latest
+elif gcloud secrets versions list APP_SECRET_2 --filter=state=enabled --format='value(name)' | grep -q .; then
+  CONNECT_APP_ID=1644634773653779
   SECRETS=$SECRETS,APP_SECRET_2=APP_SECRET_2:latest,CONNECT_APP_SECRET=APP_SECRET_2:latest
 else
+  CONNECT_APP_ID=1644634773653779
   echo "Note: APP_SECRET_2 has no value yet, so the connect page stays off."
 fi
 
 echo "== Deploying (2-4 minutes)"
 gcloud run deploy $SERVICE --source . --region $REGION --service-account $SA \
   --allow-unauthenticated --max-instances 1 --min-instances 0 --memory 512Mi --cpu-throttling \
-  --set-env-vars LEDGER_ID=$LEDGER_ID,GRAPH_VERSION=v25.0,SCHEDULER_SA=$SA,ES_CONFIG_ID=${ES_CONFIG_ID:-},CONNECT_NUMBER=${CONNECT_NUMBER:-},CONNECT_APP_ID=1644634773653779,NUMBER_TOKENS_SECRET=projects/$PROJECT/secrets/WA_NUMBER_TOKENS,CHAT_AUD=${CHAT_AUD:-},CHAT_USER=ops@kfsecurities.com \
+  --set-env-vars LEDGER_ID=$LEDGER_ID,GRAPH_VERSION=v25.0,SCHEDULER_SA=$SA,ES_CONFIG_ID=${ES_CONFIG_ID:-},CONNECT_NUMBER=${CONNECT_NUMBER:-},CONNECT_APP_ID=$CONNECT_APP_ID,NUMBER_TOKENS_SECRET=projects/$PROJECT/secrets/WA_NUMBER_TOKENS,CHAT_AUD=${CHAT_AUD:-},CHAT_USER=ops@kfsecurities.com \
   --set-secrets $SECRETS \
   --quiet
 
