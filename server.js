@@ -48,9 +48,9 @@ async function sheets() {
   }
   return sheetsApi;
 }
-async function readTable(name, spreadsheetId = LEDGER_ID) {
+async function readTable(name, spreadsheetId = LEDGER_ID, columns = '') {      // columns: 'A:E' reads only those
   const s = await sheets();
-  const r = await s.spreadsheets.values.get({ spreadsheetId, range: `'${name}'`, valueRenderOption: 'FORMATTED_VALUE' });
+  const r = await s.spreadsheets.values.get({ spreadsheetId, range: `'${name}'${columns && '!' + columns}`, valueRenderOption: 'FORMATTED_VALUE' });
   const rows = r.data.values || [];
   const head = (rows[0] || []).map(String);
   return { head, rows: rows.slice(1).map((v, i) => ({ row: i + 2, v, get: k => String(v[head.indexOf(k)] ?? '') })) };
@@ -261,16 +261,17 @@ function flushHistory() {
   });
 }
 async function saveHistory(events) {
-  const numbers = await readTable('WA Number'), old = await readTable('WA History'), row = new Map(old.rows.map(r => [r.get('wamid'), r]));
+  // tens of thousands of old messages: only the columns up to the type are read, never the texts
+  const numbers = await readTable('WA Number'), old = await readTable('WA History', LEDGER_ID, 'A:E'), row = new Map(old.rows.map(r => [r.get('wamid'), r]));
   const live = new Set((await readTable('WA Message')).rows.map(r => r.get('wamid')));
   const add = new Map(), change = new Map();
   for (const v of events) collectHistory(v, numbers, { row, live, add, change });
   const s = await sheets(), data = [];
-  for (const [n, now] of change) for (const k of Object.keys(now)) data.push({ range: `'WA History'!${colLetter(old.head.indexOf(k))}${n}`, values: [[now[k]]] });
+  for (const [n, now] of change) for (const k of Object.keys(now)) data.push({ range: `'WA History'!${colLetter(HISTORY.indexOf(k))}${n}`, values: [[now[k]]] });
   // RAW: these texts are stored as they are and never read as a formula
   if (data.length) await s.spreadsheets.values.batchUpdate({ spreadsheetId: LEDGER_ID, requestBody: { valueInputOption: 'RAW', data } });
   if (add.size) await s.spreadsheets.values.append({ spreadsheetId: LEDGER_ID, range: "'WA History'!A1", valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS',
-    requestBody: { values: [...add.values()].map(o => old.head.map(h => o[h] ?? '')) } });
+    requestBody: { values: [...add.values()].map(o => HISTORY.map(h => o[h] ?? '')) } });
   log('history: events', events.length, 'saved', add.size, 'updated', change.size);
 }
 function collectHistory(v, numbers, { row, live, add, change }) {
