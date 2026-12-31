@@ -108,8 +108,11 @@ app.get('/webhook', (req, res) => {
 // failed write must return 500 so Meta sends the event again (repeats are skipped by wamid).
 app.post('/webhook', async (req, res) => {
   if (!signatureOk(req)) { log('bad signature'); return res.sendStatus(401); }
-  const job = queue.then(() => processEvents(req.body));
-  queue = job.catch(() => {});
+  // Old chats come in hundreds of events at once: they are saved together, beside the line, so new messages never wait for them.
+  const all = ((req.body || {}).entry || []).flatMap(e => e.changes || []);
+  const old = all.length > 0 && all.every(ch => ch.field === 'history');
+  const job = old ? processEvents(req.body) : queue.then(() => processEvents(req.body));
+  if (!old) queue = job.catch(() => {});
   try { await job; res.sendStatus(200); }
   catch (e) { log('webhook error', e.stack || e); res.sendStatus(500); }
 });
@@ -241,14 +244,40 @@ async function handleStatus(s) {
 // Old chats, sent once by Meta after a number is linked with "share chats". They only go to the tab "WA History",
 // which the chat page shows above the live messages: no lead, no alert and no reply ever comes from them.
 const HISTORY = ['wamid', 'number_id', 'customer_phone', 'direction', 'type', 'body', 'media_link', 'status', 'timestamp'];
-async function handleHistory(v) {
-  const meta = v.metadata || {}, own = String(meta.display_phone_number || '').replace(/\D/g, '');
-  const num = await numberFor(meta.phone_number_id) ||       // the id is saved at the end of linking, old chats may come before that
-    (own && (await readTable('WA Number')).rows.find(r => r.get('phone').replace(/\D/g, '') === own));
-  if (!num) return log('history: unknown number', meta.phone_number_id);
-  const old = await readTable('WA History'), row = new Map(old.rows.map(r => [r.get('wamid'), r]));
+const HISTORY_EVERY = Number(process.env.HISTORY_EVERY || 8000);   // ms; Google Sheets allows 60 reads and 60 writes a minute
+let waitingOld = [];
+function handleHistory(v) {                                  // answers when the event is in the sheet; a failure makes Meta send it again
+  return new Promise((ok, no) => {
+    waitingOld.push({ v, ok, no });
+    if (waitingOld.length === 1) setTimeout(flushHistory, HISTORY_EVERY);
+  });
+}
+let flushing = Promise.resolve();
+function flushHistory() {
+  flushing = flushing.then(async () => {
+    const group = waitingOld; waitingOld = [];
+    try { await saveHistory(group.map(g => g.v)); group.forEach(g => g.ok()); }
+    catch (e) { group.forEach(g => g.no(e)); }
+  });
+}
+async function saveHistory(events) {
+  const numbers = await readTable('WA Number'), old = await readTable('WA History'), row = new Map(old.rows.map(r => [r.get('wamid'), r]));
   const live = new Set((await readTable('WA Message')).rows.map(r => r.get('wamid')));
-  const add = new Map(), change = [];
+  const add = new Map(), change = new Map();
+  for (const v of events) collectHistory(v, numbers, { row, live, add, change });
+  const s = await sheets(), data = [];
+  for (const [n, now] of change) for (const k of Object.keys(now)) data.push({ range: `'WA History'!${colLetter(old.head.indexOf(k))}${n}`, values: [[now[k]]] });
+  // RAW: these texts are stored as they are and never read as a formula
+  if (data.length) await s.spreadsheets.values.batchUpdate({ spreadsheetId: LEDGER_ID, requestBody: { valueInputOption: 'RAW', data } });
+  if (add.size) await s.spreadsheets.values.append({ spreadsheetId: LEDGER_ID, range: "'WA History'!A1", valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS',
+    requestBody: { values: [...add.values()].map(o => old.head.map(h => o[h] ?? '')) } });
+  log('history: events', events.length, 'saved', add.size, 'updated', change.size);
+}
+function collectHistory(v, numbers, { row, live, add, change }) {
+  const meta = v.metadata || {}, own = String(meta.display_phone_number || '').replace(/\D/g, '');
+  const num = numbers.rows.find(r => r.get('phone_number_id') === String(meta.phone_number_id)) ||   // the id is saved at the end of linking, old chats may come before that
+    (own && numbers.rows.find(r => r.get('phone').replace(/\D/g, '') === own));
+  if (!num) return log('history: unknown number', meta.phone_number_id);
   const take = (m, phone) => {
     if (!m.id || live.has(m.id) || ['system', 'unsupported', 'errors'].includes(m.type)) return;
     const d = m.type === 'media_placeholder' ? { type: 'media', body: '' } : describe(m), known = add.get(m.id) || row.get(m.id);
@@ -256,7 +285,7 @@ async function handleHistory(v) {
       const type = known.get ? known.get('type') : known.type;
       if (type !== 'media' || d.type === 'media') return;
       const now = { type: d.type, body: d.body, media_link: d.media || '' };
-      return known.get ? change.push([known.row, now]) : Object.assign(known, now);
+      return known.get ? change.set(known.row, now) : Object.assign(known, now);
     }
     const out = last10(m.from) === last10(own);
     phone = phone || (out ? m.to : m.from);
@@ -270,12 +299,6 @@ async function handleHistory(v) {
     if (h.metadata) log('history: phase', h.metadata.phase, 'chunk', h.metadata.chunk_order, 'progress', h.metadata.progress);
   }
   for (const m of v.messages || []) take(m);
-  const s = await sheets();
-  for (const [n, now] of change) await setCells('WA History', old.head, n, now);
-  // RAW: these texts are stored as they are and never read as a formula
-  if (add.size) await s.spreadsheets.values.append({ spreadsheetId: LEDGER_ID, range: "'WA History'!A1", valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS',
-    requestBody: { values: [...add.values()].map(o => old.head.map(h => o[h] ?? '')) } });
-  log('history: saved', add.size, 'updated', change.length);
 }
 
 // ---------------- who is not a customer ----------------
