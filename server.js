@@ -57,7 +57,8 @@ async function readTable(name, spreadsheetId = LEDGER_ID, columns = '') {      /
 }
 function colLetter(n) { let s = ''; n++; while (n) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; }
 // Customers write these texts: a leading = + - @ must stay text, never become a sheet formula.
-const safe = x => (typeof x === 'string' && /^[=+\-@']/.test(x) ? "'" + x : x);
+// So must a row id such as 661e0007, which Sheets would read as the number 6.61E+09.
+const safe = x => (typeof x === 'string' && /^([=+\-@']|\d+e\d+$)/i.test(x) ? "'" + x : x);
 async function appendRow(name, head, obj) {
   const s = await sheets();
   const row = head.map(h => (obj[h] === undefined ? '' : safe(obj[h])));
