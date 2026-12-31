@@ -19,7 +19,7 @@ gcloud iam service-accounts describe $SA >/dev/null 2>&1 || \
   gcloud iam service-accounts create kf-bridge --display-name "KF WhatsApp Bridge"
 
 echo "== Secrets"
-for S in VERIFY_TOKEN META_TOKEN APP_SECRET APP_SECRET_2 WA_NUMBER_TOKENS; do
+for S in VERIFY_TOKEN META_TOKEN APP_SECRET APP_SECRET_2 WA_NUMBER_TOKENS TATA_TOKEN CALL_SECRET; do
   gcloud secrets describe $S >/dev/null 2>&1 || gcloud secrets create $S --replication-policy=automatic >/dev/null
   gcloud secrets add-iam-policy-binding $S --member=serviceAccount:$SA --role=roles/secretmanager.secretAccessor >/dev/null
 done
@@ -64,6 +64,14 @@ else
   CONNECT_APP_ID=1644634773653779
   echo "Note: APP_SECRET_2 has no value yet, so the connect page stays off."
 fi
+
+# Phone calls (Tata Smartflo) stay off until both have a value.
+HAS_CALLS=yes
+for S in TATA_TOKEN CALL_SECRET; do
+  gcloud secrets versions list $S --filter=state=enabled --format='value(name)' | grep -q . || HAS_CALLS=
+done
+if [ -n "$HAS_CALLS" ]; then SECRETS=$SECRETS,TATA_TOKEN=TATA_TOKEN:latest,CALL_SECRET=CALL_SECRET:latest
+else echo "Note: TATA_TOKEN or CALL_SECRET has no value yet, so phone calls stay off."; fi
 
 echo "== Deploying (2-4 minutes)"
 gcloud run deploy $SERVICE --source . --region $REGION --service-account $SA \

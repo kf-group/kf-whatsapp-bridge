@@ -564,6 +564,7 @@ async function sendToMeta(r, msgs) {
 }
 
 require('./voice')(app);
+require('./calls')(app, { readTable, appendRow, setCells, trusted, parseIst, ist, log });
 require('./connect')(app, { GRAPH, readTable, setCells, log });
 
 app.get('/health', (_req, res) => res.json({ ok: true, service: 'kf-whatsapp-bridge' }));
