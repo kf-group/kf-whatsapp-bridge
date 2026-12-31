@@ -335,6 +335,15 @@ async function foundIn(tabs, p10) {
   return '';
 }
 
+// When a lead was made, or last worked on by a staff member while it is still open. A customer whose trip the team
+// is arranging stays in that lead, however old it is.
+function lastWorked(r) {
+  const made = parseIst(r.get('created_at')) || new Date(0);
+  if (CLOSED.includes(r.get('status').toLowerCase()) || !r.get('last_action_by').includes('@')) return made;
+  const worked = parseIst(r.get('last_action_at'));
+  return worked && worked > made && worked <= new Date() ? worked : made;
+}
+
 // Find the Lead this conversation belongs to, or create one (Option 1: leads only).
 async function leadFor(waPhone, name, num, firstText, create = true, adText = '', uid = '') {
   const p10 = last10(waPhone);
@@ -345,7 +354,7 @@ async function leadFor(waPhone, name, num, firstText, create = true, adText = ''
   // hidden number: the leads of this person's earlier messages
   const earlier = new Set(uid ? (await readTable('WA Message')).rows.filter(r => r.get('lead_id') && r.get('customer_name').endsWith(idTag(uid))).map(r => r.get('lead_id')) : []);
   const mine = leads.rows.filter(r => (uid ? earlier.has(r.get('id')) : last10(r.get('contact')) === p10 && p10.length === 10))
-    .map(r => ({ r, at: parseIst(r.get('created_at')) || new Date(0) }))
+    .map(r => ({ r, at: lastWorked(r) }))
     .sort((a, b) => b.at - a.at);
 
   const customers = await readTable('Customer');
