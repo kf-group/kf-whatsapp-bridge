@@ -339,7 +339,10 @@ async function leadFor(waPhone, name, num, firstText, create = true, adText = ''
   if (!create) return '';
   const known = cust || uid ? '' : await foundIn(NOT_CUSTOMERS, p10);
   if (known) { log('no lead, phone is in', known); return ''; }
-  // create a new lead
+  // create a new lead; several people in assign_to ("a@.., b@..") take turns
+  const owners = num.get('assign_to').split(',').map(x => x.trim()).filter(Boolean);
+  const before = leads.rows.filter(r => r.get('wa_number_id') === num.get('id') && r.get('notes').startsWith('via WhatsApp ')).pop();
+  const owner = owners[(owners.indexOf(before ? before.get('assigned_to') : '') + 1) % owners.length] || '';
   const acc = (await readTable('WA Account')).rows.find(a => a.get('id') === num.get('account_id'));
   const company = acc ? acc.get('company_id') : '';
   const id = id8();
@@ -349,7 +352,7 @@ async function leadFor(waPhone, name, num, firstText, create = true, adText = ''
     lead_name: name || (cust ? cust.get('name') : '') || ('WA ' + (uid || p10)),
     contact: p10, company_id: company, source: 'Social Media',   // same as the desk: shared evenly by lead routing
     requirement: [adText && 'Ad: ' + adText, firstText || 'WhatsApp enquiry'].filter(Boolean).join(' | ').slice(0, 300),
-    status: 'Follow-up', assigned_to: num.get('assign_to'),
+    status: 'Follow-up', assigned_to: owner,
     notes: `via WhatsApp ${num.get('display_name') || ''} (${num.get('phone')}) – new customer message, ${uid ? 'phone number hidden by the customer: reply on the WhatsApp phone and ask for the number' : 'team to call or reply'}. Auto-created by KF WhatsApp Bridge`,
     'follow up date': istDate(now), wa_number_id: num.get('id')
   });
