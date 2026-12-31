@@ -344,6 +344,14 @@ function lastWorked(r) {
   return worked && worked > made && worked <= new Date() ? worked : made;
 }
 
+// A booking that is not over yet (or ended less than a day ago).
+async function tripToCome(customerId, now) {
+  try {
+    return (await readTable('Booking')).rows.some(b => b.get('customer_id') === customerId && ['confirmed', 'requested'].includes(b.get('status').toLowerCase()) &&
+      (parseIst(b.get('trip_end_datetime')) || parseIst(b.get('trip_start_datetime')) || 0) > now - 86400000);
+  } catch (e) { log('could not read Booking', e.message); return false; }
+}
+
 // Find the Lead this conversation belongs to, or create one (Option 1: leads only).
 async function leadFor(waPhone, name, num, firstText, create = true, adText = '', uid = '') {
   const p10 = last10(waPhone);
@@ -376,7 +384,11 @@ async function leadFor(waPhone, name, num, firstText, create = true, adText = ''
   // create a new lead; several people in assign_to ("a@.., b@..") take turns
   const owners = num.get('assign_to').split(',').map(x => x.trim()).filter(Boolean);
   const before = leads.rows.filter(r => r.get('wa_number_id') === num.get('id') && r.get('notes').startsWith('via WhatsApp ')).pop();
-  const owner = owners[(owners.indexOf(before ? before.get('assigned_to') : '') + 1) % owners.length] || '';
+  // a customer with a trip still to come stays with the person who looks after them
+  const keeper = mine[0] ? mine[0].r.get('assigned_to') : '';
+  const theirs = cust && keeper && await tripToCome(cust.get('id'), now) &&
+    (await readTable('WA Number')).rows.some(n => n.get('assign_to').split(',').some(x => x.trim() === keeper));   // still takes leads
+  const owner = theirs ? keeper : owners[(owners.indexOf(before ? before.get('assigned_to') : '') + 1) % owners.length] || '';
   const acc = (await readTable('WA Account')).rows.find(a => a.get('id') === num.get('account_id'));
   const company = acc ? acc.get('company_id') : '';
   const id = id8();
